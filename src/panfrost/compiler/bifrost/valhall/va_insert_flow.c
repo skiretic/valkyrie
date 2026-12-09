@@ -501,6 +501,18 @@ va_insert_flow_control_nops(bi_context *ctx)
 
    if (frag && !start->pass_flags)
       bi_flow(ctx, bi_before_block(start), VA_FLOW_DISCARD);
+
+   /* LOCAL (Valkyrie RP4-22): candidate. Vertex warps may carry lanes that
+    * are not vertices of the draw and run the shader with garbage inputs (only
+    * their stores are dropped). A data-dependent loop in such a lane never ends
+    * and the vertex job times out
+    * (dEQP-VK.glsl.loops.special.do_while_dynamic_iterations.dowhile_trap_vertex,
+    * an expected Crash on G610/G720 upstream). Terminate discarded threads at
+    * the start, as fragment shaders do with unused helper threads; a no-op if
+    * no lane is flagged.
+    */
+   if (ctx->stage == MESA_SHADER_VERTEX)
+      bi_flow(ctx, bi_before_block(start), VA_FLOW_DISCARD);
 }
 
 /*

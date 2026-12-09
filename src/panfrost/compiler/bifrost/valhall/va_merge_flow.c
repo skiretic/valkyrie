@@ -321,7 +321,8 @@ va_merge_flow(bi_context *ctx)
       merge_resource_waits(block);
       merge_waits(block);
 
-      if (ctx->stage == MESA_SHADER_FRAGMENT && !ctx->inputs->is_blend)
+      if ((ctx->stage == MESA_SHADER_FRAGMENT && !ctx->inputs->is_blend) ||
+          ctx->stage == MESA_SHADER_VERTEX)
          merge_discard(block);
    }
 }
