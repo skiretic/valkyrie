@@ -338,14 +338,17 @@ panvk_per_arch(cmd_prepare_tiler_context)(struct panvk_cmd_buffer *cmdbuf,
     * heap. Reuse of a heap is ordered by the kernel's implicit fences on the
     * heap BO, which every submit of the batch lists.
     *
-    * With three heaps, the vertex/tiler chain of batch N+3 waits for the
+    * With H heaps, the vertex/tiler chain of batch N+H waits for the
     * fragment job of batch N. That alone does not bound the jobs of a queue
-    * on the GPU (fragment-only batches, RP4-25); the submit path makes the
-    * bound of three explicit (fragment N running, fragment N+1 queued,
-    * vertex/tiler N+2), see panvk_queue_submit_batch(). panfrost assumes no
-    * more than three per address space (panfrost_mmu_as_get
-    * WARN_ON(as_count >= NUM_JOB_SLOTS + 1)); four heaps went past that and
-    * ended in scheduler timeouts on the G77. */
+    * on the GPU (fragment-only batches, RP4-25). Upstream panfrost assumes
+    * no more than three per address space (panfrost_mmu_as_get
+    * WARN_ON(as_count >= NUM_JOB_SLOTS + 1)): four heaps went past that and
+    * ended in scheduler timeouts on the G77. There (dev->jm_bound_jobs)
+    * three heaps are used and the submit path makes the bound of three
+    * explicit (fragment N running, fragment N+1 queued, vertex/tiler N+2),
+    * see panvk_queue_submit_batch(). A kernel that takes two jobs per slot
+    * of one file needs no bound, the hardware queue is one, and gets more
+    * heaps (panvk_per_arch(create_device), RP4-19). */
    batch->tiler_heap = dev->tiler_heap;
    if (dev->tiler_heap_alt_count) {
       uint32_t idx =
