@@ -68,11 +68,18 @@ struct panvk_device {
    } kmod;
 
    struct panvk_priv_bo *tiler_heap;
-   /* LOCAL (Valkyrie V4): two more tiler heaps on v9 JM; tiling batches
-    * take tiler_heap and these in turn, so consecutive batches can overlap on
-    * the GPU. See cmd_prepare_tiler_context for why not more. */
-   struct panvk_priv_bo *tiler_heap_alt[2];
+   /* LOCAL (Valkyrie V4): more tiler heaps on v9 JM; tiling batches take
+    * tiler_heap and these in turn, so consecutive batches can overlap on
+    * the GPU. Two (three heaps) on a kernel that allows a file only three
+    * jobs on the GPU, more where the kernel says it takes more
+    * (jm_bound_jobs false), see panvk_per_arch(create_device) and
+    * cmd_prepare_tiler_context. */
+#define PANVK_JM_MAX_TILER_HEAPS 8
+   struct panvk_priv_bo *tiler_heap_alt[PANVK_JM_MAX_TILER_HEAPS - 1];
    uint32_t tiler_heap_alt_count;
+   /* The submit path has to keep the jobs of a queue on the GPU to three
+    * (RP4-25), see panvk_queue_submit_batch(). */
+   bool jm_bound_jobs;
    struct panvk_priv_bo *sample_positions;
 
    struct {

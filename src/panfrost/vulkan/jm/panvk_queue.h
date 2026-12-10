@@ -30,7 +30,8 @@ struct panvk_gpu_queue {
     * last PANVK_JM_FRAG_HISTORY fragment jobs submitted on this queue, a ring
     * whose oldest entry is frag_syncs[frag_sync_idx]. An overlapping
     * vertex/tiler chain waits for that one, see panvk_queue_submit_batch().
-    * All 0 when batch overlap is off. */
+    * All 0 when batch overlap is off or the kernel needs no bound
+    * (panvk_device::jm_bound_jobs false). */
 #define PANVK_JM_FRAG_HISTORY 3
    uint32_t frag_syncs[PANVK_JM_FRAG_HISTORY];
    uint32_t frag_sync_idx;

@@ -13,6 +13,7 @@
 #include <fcntl.h>
 #include <xf86drm.h>
 
+#include "drm-uapi/panfrost_drm.h"
 #include "drm-uapi/panthor_drm.h"
 
 #include "vk_cmd_enqueue_entrypoints.h"
@@ -39,10 +40,16 @@
 
 #include "kmod/pan_kmod.h"
 #include "util/os_file.h"
+#include "util/u_debug.h"
 #include "util/u_printf.h"
 #include "pan_props.h"
 #include "pan_samples.h"
 #include "poly/geometry.h"
+
+/* LOCAL (Valkyrie, RP4-19): GET_PARAM of the rp4pro kernel's panfrost, not in
+ * the upstream uAPI header: jobs of one file the kernel takes on the GPU at
+ * the same time (job slots x jobs per slot). */
+#define PANVK_PANFROST_PARAM_RP4PRO_AS_JOB_LIMIT 0x52503401
 
 #include <fcntl.h>
 
@@ -614,7 +621,35 @@ panvk_per_arch(create_device)(struct panvk_physical_device *physical_device,
 
 #if PAN_ARCH == 9
    if (!PANVK_DEBUG(NO_BATCH_OVERLAP)) {
-      for (uint32_t i = 0; i < ARRAY_SIZE(device->tiler_heap_alt); i++) {
+      /* LOCAL (Valkyrie, RP4-19): how many batches may be between the
+       * vertex/tiler chain on the GPU and the oldest fragment job that still
+       * reads its heap is the number of heaps. Upstream panfrost complains
+       * (WARN per submit in panfrost_mmu_as_get) once a file has more than
+       * three jobs on the GPU, so there the submit path bounds them and three
+       * heaps are all that can be used. The rp4pro kernel counts two jobs per
+       * slot, which is what the hardware queues anyway, and says so with a
+       * GET_PARAM of its own (-EINVAL elsewhere): then the heaps are the only
+       * limit. GT4's ROAA path issues ~60 one-draw passes per frame whose
+       * chains and fragment jobs take a few microseconds each while every
+       * hand-over between the two job slots goes through the kernel (~20 us):
+       * with N heaps N such passes share one round trip. Six is where the
+       * modelled gain levels off (research/rp4-19-job-latency.md).
+       * PANVK_JM_TILER_HEAPS=1..8 overrides the count (test knob). */
+      struct drm_panfrost_get_param as_job_limit = {
+         .param = PANVK_PANFROST_PARAM_RP4PRO_AS_JOB_LIMIT,
+      };
+      /* Two job slots in use (fragment, vertex/tiler/compute), two jobs each. */
+      const bool deep =
+         !pan_kmod_ioctl(device->kmod.dev->fd, DRM_IOCTL_PANFROST_GET_PARAM,
+                         &as_job_limit) &&
+         as_job_limit.value >= 4;
+      const uint32_t heap_count =
+         CLAMP(debug_get_num_option("PANVK_JM_TILER_HEAPS", deep ? 6 : 3), 1,
+               PANVK_JM_MAX_TILER_HEAPS);
+
+      device->jm_bound_jobs = !deep;
+
+      for (uint32_t i = 0; i < heap_count - 1; i++) {
          result = panvk_priv_bo_create(
             device, 128 * 1024 * 1024,
             PAN_KMOD_BO_FLAG_NO_MMAP | PAN_KMOD_BO_FLAG_ALLOC_ON_FAULT,

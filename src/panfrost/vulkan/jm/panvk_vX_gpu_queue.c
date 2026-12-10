@@ -197,8 +197,9 @@ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
     * the fragment jobs of earlier batches still run, when nothing recorded
     * between them asks for that order (batch->no_frag_dep).
     *
-    * in_fences[0] is queue->sync, the last job submitted: replace it with
-    * an older fragment job (below). The kernel also orders every job after
+    * in_fences[0] is queue->sync, the last job submitted: drop it, or
+    * replace it with an older fragment job (below). The kernel also orders
+    * every job after
     * all earlier jobs that list one of its BOs (implicit fences, always
     * "write"), and the descriptor pool, sample position and attachment BOs
     * are shared between batches, so the chain only lists its tiler heap: the next batch that uses that heap then waits
@@ -217,9 +218,15 @@ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
                     !util_dynarray_num_elements(&batch->event_ops,
                                                 struct panvk_cmd_event_op) &&
                     !cmdbuf->state.uses_poly_heap &&
-                    queue->frag_syncs[0] && nr_in_fences >= 1 &&
+                    dev->tiler_heap_alt_count && nr_in_fences >= 1 &&
                     in_fences[0] == queue->sync;
-   if (vtc_indep) {
+   if (vtc_indep && !queue->frag_syncs[0]) {
+      /* The kernel takes two jobs per slot of this file (no ring, see
+       * create_gpu_queue): the tiler heap, listed below, is the only thing
+       * this chain waits for. */
+      vtc_in_fences++;
+      vtc_nr_in_fences--;
+   } else if (vtc_indep) {
       /* The heap ring alone does not bound the jobs on the GPU (RP4-25): a
        * fragment-only batch (clear, resolve) is ordered after the previous
        * fragment job only by the shared BOs, and the kernel scheduler lets a
@@ -235,6 +242,8 @@ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
        * the fragment job of an overlapping batch only waits on queue->sync,
        * so it can be changed in place. */
       in_fences[0] = queue->frag_syncs[queue->frag_sync_idx];
+   }
+   if (vtc_indep) {
       if (batch->tiler_heap) {
          vtc_heap_bo = pan_kmod_bo_handle(batch->tiler_heap->bo);
          vtc_bos = &vtc_heap_bo;
@@ -600,7 +609,8 @@ panvk_per_arch(create_gpu_queue)(struct panvk_device *device,
    }
 
 #if PAN_ARCH == 9
-   if (device->tiler_heap_alt_count) {
+   /* Only where the kernel allows a file three jobs on the GPU. */
+   if (device->tiler_heap_alt_count && device->jm_bound_jobs) {
       for (uint32_t i = 0; i < PANVK_JM_FRAG_HISTORY; i++) {
          ret = pan_kmod_sync_create(device->kmod.dev,
                                     DRM_SYNCOBJ_CREATE_SIGNALED,
