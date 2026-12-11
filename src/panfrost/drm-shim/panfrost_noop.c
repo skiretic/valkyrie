@@ -97,6 +97,18 @@ panfrost_ioctl_get_param(int fd, unsigned long request, void *arg)
    case DRM_PANFROST_PARAM_THREAD_MAX_WORKGROUP_SZ:
       gp->value = 256;
       return 0;
+   case 0x52503401: {
+      /* LOCAL (Valkyrie, RP4-19): the rp4pro kernel's AS job limit
+       * (PANVK_PANFROST_PARAM_RP4PRO_AS_JOB_LIMIT). Absent like on an
+       * upstream kernel unless PAN_SHIM_AS_JOB_LIMIT gives a value. */
+      const char *limit = getenv("PAN_SHIM_AS_JOB_LIMIT");
+
+      if (!limit)
+         return -1;
+
+      gp->value = strtol(limit, NULL, 0);
+      return 0;
+   }
    default:
       fprintf(stderr, "Unknown DRM_IOCTL_PANFROST_GET_PARAM %d\n", gp->param);
       return -1;
