@@ -832,7 +832,23 @@ cmd_preload_zs_attachments(struct panvk_cmd_buffer *cmdbuf,
     */
 #if PAN_ARCH >= 13
    fs->modes[dcd_idx] = MALI_PRE_POST_FRAME_SHADER_MODE_PREPASS_ALWAYS;
-#elif PAN_ARCH >= 9
+#elif PAN_ARCH == 9
+   /* LOCAL (Valkyrie RP4-59): EARLY_ZS_ALWAYS runs the ZS preload in every
+    * tile of the framebuffer, also in tiles no primitive of the pass
+    * touches. PCSX2 keeps its depth/stencil target bound for passes that
+    * draw one sprite, so on v9 that was a full-target depth+stencil read per
+    * pass. Such a tile is never written back either (the preload is a clean
+    * write), so loading it buys nothing: use INTERSECT like the colour
+    * preload, unless the load has to happen everywhere.
+    * PANVK_DEBUG=zs_preload_always restores EARLY_ZS_ALWAYS.
+    */
+   if (PANVK_DEBUG(ZS_PRELOAD_ALWAYS))
+      fs->modes[dcd_idx] = MALI_PRE_POST_FRAME_SHADER_MODE_EARLY_ZS_ALWAYS;
+   else if (always_load(load, &key))
+      fs->modes[dcd_idx] = MALI_PRE_POST_FRAME_SHADER_MODE_ALWAYS;
+   else
+      fs->modes[dcd_idx] = MALI_PRE_POST_FRAME_SHADER_MODE_INTERSECT;
+#elif PAN_ARCH >= 10
    fs->modes[dcd_idx] = MALI_PRE_POST_FRAME_SHADER_MODE_EARLY_ZS_ALWAYS;
 #else
    /* We could use INTERSECT on Bifrost v7 too, but EARLY_ZS_ALWAYS has the
