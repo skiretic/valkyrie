@@ -15,6 +15,8 @@
 
 #include "util/disk_cache.h"
 #include "util/os_misc.h"
+#include "util/os_time.h"
+#include "util/simple_mtx.h"
 #include "util/u_atomic.h"
 #include "git_sha1.h"
 
@@ -721,6 +723,37 @@ panvk_GetPhysicalDeviceCooperativeMatrixPropertiesKHR(
    return vk_outarray_status(&out);
 }
 
+/* LOCAL (Valkyrie RP4-59): os_get_available_system_memory() opens and parses
+ * /proc/meminfo. Apps using VMA with VK_EXT_memory_budget (PCSX2/ARMSX2) ask
+ * for the budget several times a frame, and in the RP4-59 replays that read
+ * was 1-2 % of the submitting thread. MemAvailable is an estimate that moves
+ * slowly; reuse it for 100 ms.
+ */
+static bool
+panvk_available_system_memory(uint64_t *size)
+{
+   static simple_mtx_t lock = SIMPLE_MTX_INITIALIZER;
+   static uint64_t cached_at_ns, cached_size;
+   static bool cached_valid;
+   const uint64_t now = os_time_get_nano();
+   bool ok = true;
+
+   simple_mtx_lock(&lock);
+   if (!cached_valid || now - cached_at_ns > 100 * 1000 * 1000) {
+      uint64_t s;
+      ok = os_get_available_system_memory(&s);
+      if (ok) {
+         cached_size = s;
+         cached_at_ns = now;
+         cached_valid = true;
+      }
+   }
+   *size = cached_size;
+   simple_mtx_unlock(&lock);
+
+   return ok;
+}
+
 VKAPI_ATTR void VKAPI_CALL
 panvk_GetPhysicalDeviceMemoryProperties2(
    VkPhysicalDevice physicalDevice,
@@ -760,8 +793,12 @@ panvk_GetPhysicalDeviceMemoryProperties2(
          p->heapUsage[0] = used;
 
          /* Set the budget at 90% of available to avoid thrashing */
-         p->heapBudget[0] = vk_physical_device_heap_budget_from_system(
-            &physical_device->vk, 0.9f, heap_size, used);
+         uint64_t available;
+         p->heapBudget[0] =
+            panvk_available_system_memory(&available)
+               ? vk_physical_device_heap_budget(available, 0.9f, heap_size,
+                                                used)
+               : 0;
 
          /* From the Vulkan 1.3.278 spec:
           *
