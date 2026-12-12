@@ -40,6 +40,7 @@ static VkResult
 panvk_cmd_prepare_fragment_job(struct panvk_cmd_buffer *cmdbuf, uint64_t fbd)
 {
    const struct pan_fb_layout *fb = &cmdbuf->state.gfx.render.fb.layout;
+   struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    struct panvk_batch *batch = cmdbuf->cur_batch;
    struct pan_ptr job_ptr = panvk_cmd_alloc_desc(cmdbuf, FRAGMENT_JOB);
 
@@ -61,8 +62,35 @@ panvk_cmd_prepare_fragment_job(struct panvk_cmd_buffer *cmdbuf, uint64_t fbd)
       header.index = 1;
    }
 
-   pan_jc_add_job(&batch->frag_jc, MALI_JOB_TYPE_FRAGMENT, false, false, 0, 0,
-                  &job_ptr, false);
+   /* LOCAL (Valkyrie, RP4-59): where the kernel lets the submit path skip
+    * the job slot's start/end cache flush (see panvk_submit_flush), the
+    * shader cores' texture ("other") caches are no longer invalidated
+    * between two fragment jobs, and a pass that samples what the previous
+    * pass rendered (PCSX2's draw -> copy -> sample) reads stale texels
+    * (GT4 / God of War replays on the handheld). A CACHE_FLUSH job in front
+    * of the fragment job cleans and invalidates the load/store caches and
+    * invalidates the texture caches of all shader cores; the L2 stays as it
+    * is, which is the point of skipping the slot flush. */
+   unsigned frag_dep = 0;
+   if (dev->jm_skip_cache_flush) {
+      struct pan_ptr fl = panvk_cmd_alloc_desc(cmdbuf, CACHE_FLUSH_JOB);
+
+      if (!fl.gpu)
+         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+
+      pan_section_pack(fl.cpu, CACHE_FLUSH_JOB, PAYLOAD, cf) {
+         cf.clean_shader_core_ls = true;
+         cf.invalidate_shader_core_ls = true;
+         cf.invalidate_shader_core_other = true;
+      }
+
+      frag_dep = pan_jc_add_job(&batch->frag_jc, MALI_JOB_TYPE_CACHE_FLUSH,
+                                false, false, 0, 0, &fl, false);
+      util_dynarray_append(&batch->jobs, fl.cpu);
+   }
+
+   pan_jc_add_job(&batch->frag_jc, MALI_JOB_TYPE_FRAGMENT, false, false,
+                  frag_dep, 0, &job_ptr, false);
    util_dynarray_append(&batch->jobs, job_ptr.cpu);
    return VK_SUCCESS;
 }

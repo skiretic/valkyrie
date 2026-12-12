@@ -140,7 +140,11 @@ panvk_job_desc_size(const uint32_t *w)
  * bits (device->jm_skip_cache_flush):
  *
  * - SKIP_CACHE_START on every job but the first one of each job slot in the
- *   submit. Jobs of one slot run in submit order, so every job starts after
+ *   submit. The slot flush is also what invalidates the shader cores' texture
+ *   caches between jobs, so every fragment job is preceded by a CACHE_FLUSH
+ *   job that does only that (panvk_cmd_prepare_fragment_job); without it two
+ *   fragment jobs in a row with no slot flush between them sample stale
+ *   texels. Jobs of one slot run in submit order, so every job starts after
  *   the first job of its slot started, i.e. after a clean+invalidate that
  *   came after everything the host wrote before vkQueueSubmit and after the
  *   wait semaphores (each batch's first job waits for them). One per slot,
