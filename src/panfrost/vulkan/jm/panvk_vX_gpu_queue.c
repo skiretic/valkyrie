@@ -139,18 +139,20 @@ panvk_job_desc_size(const uint32_t *w)
  * shader cores and both job slots. So on a kernel that takes the rp4pro job
  * bits (device->jm_skip_cache_flush):
  *
- * - SKIP_CACHE_START on every job but the first one of each job slot in the
- *   submit. The slot flush is also what invalidates the shader cores' texture
- *   caches between jobs, so every fragment job is preceded by a CACHE_FLUSH
- *   job that does only that (panvk_cmd_prepare_fragment_job); without it two
- *   fragment jobs in a row with no slot flush between them sample stale
- *   texels. Jobs of one slot run in submit order, so every job starts after
- *   the first job of its slot started, i.e. after a clean+invalidate that
- *   came after everything the host wrote before vkQueueSubmit and after the
- *   wait semaphores (each batch's first job waits for them). One per slot,
- *   not one per submit: a vertex/tiler chain that only waits for older
- *   fragment work (vtc_indep) can start before the submit's first fragment
- *   job.
+ * - SKIP_CACHE_START on every fragment job but the first one of the submit.
+ *   Fragment jobs run in submit order, so each starts after the submit's
+ *   first fragment job started, i.e. after a clean+invalidate that came
+ *   after everything the host wrote before vkQueueSubmit and after the wait
+ *   semaphores (each batch's first job waits for them). The slot flush is
+ *   also what invalidates the shader cores' texture caches between jobs, so
+ *   every fragment job is preceded by a CACHE_FLUSH job that does only that
+ *   (panvk_cmd_prepare_fragment_job); without it two fragment jobs in a row
+ *   with no slot flush between them sample stale texels (GT4 and God of War
+ *   replays on the handheld). Vertex/tiler/compute chains keep their start
+ *   flush: it cost nothing measurable (God of War 123.1 fps with or without
+ *   it) and covers what they read from earlier fragment jobs or the host.
+ *   The gain is all between fragment jobs: keeping their end flush instead
+ *   gives none.
  * - SKIP_CACHE_END on every job but the last one submitted. That job waits
  *   for the job submitted before it (queue->sync) and every vertex/tiler
  *   chain is waited for by its own fragment job, so it is the last to
@@ -210,7 +212,7 @@ panvk_submit_flush_bits(struct panvk_submit_flush *fl,
 
    uint32_t bits = 0;
 
-   if (started)
+   if (started && slot == 0)
       bits |= PANVK_PANFROST_JD_REQ_SKIP_CACHE_START;
 
    if (!(last_job_of_batch && batch == fl->last_batch))
