@@ -80,6 +80,9 @@ struct panvk_device {
    /* The submit path has to keep the jobs of a queue on the GPU to three
     * (RP4-25), see panvk_queue_submit_batch(). */
    bool jm_bound_jobs;
+   /* LOCAL (Valkyrie, RP4-59): the kernel takes the rp4pro job bits that
+    * skip the per-job cache clean+invalidate, see gpu_queue_submit. */
+   bool jm_skip_cache_flush;
    struct panvk_priv_bo *sample_positions;
 
    struct {

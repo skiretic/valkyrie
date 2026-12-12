@@ -51,6 +51,14 @@
  * the same time (job slots x jobs per slot). */
 #define PANVK_PANFROST_PARAM_RP4PRO_AS_JOB_LIMIT 0x52503401
 
+/* LOCAL (Valkyrie, RP4-59): GET_PARAM of the rp4pro kernel's panfrost: the
+ * PANFROST_JD_REQ_* bits it takes. The two below skip the cache
+ * clean+invalidate at the start / end of a job (kbase's SKIP_CACHE_START /
+ * SKIP_CACHE_END); -EINVAL on kernels without them. */
+#define PANVK_PANFROST_PARAM_RP4PRO_JD_REQ 0x52503402
+#define PANVK_PANFROST_JD_REQ_SKIP_CACHE_START (1u << 28)
+#define PANVK_PANFROST_JD_REQ_SKIP_CACHE_END (1u << 29)
+
 #include <fcntl.h>
 
 static void *
@@ -648,6 +656,17 @@ panvk_per_arch(create_device)(struct panvk_physical_device *physical_device,
                PANVK_JM_MAX_TILER_HEAPS);
 
       device->jm_bound_jobs = !deep;
+
+      struct drm_panfrost_get_param jd_req = {
+         .param = PANVK_PANFROST_PARAM_RP4PRO_JD_REQ,
+      };
+      const uint64_t skip_bits = PANVK_PANFROST_JD_REQ_SKIP_CACHE_START |
+                                 PANVK_PANFROST_JD_REQ_SKIP_CACHE_END;
+      device->jm_skip_cache_flush =
+         !PANVK_DEBUG(FLUSH_EVERY_JOB) &&
+         !pan_kmod_ioctl(device->kmod.dev->fd, DRM_IOCTL_PANFROST_GET_PARAM,
+                         &jd_req) &&
+         (jd_req.value & skip_bits) == skip_bits;
 
       for (uint32_t i = 0; i < heap_count - 1; i++) {
          result = panvk_priv_bo_create(

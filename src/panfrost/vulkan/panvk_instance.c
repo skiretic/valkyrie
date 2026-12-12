@@ -57,6 +57,7 @@ static const struct debug_control panvk_debug_options[] = {
    {"no_fb_barrier", PANVK_DEBUG_NO_FB_BARRIER},
    {"no_batch_overlap", PANVK_DEBUG_NO_BATCH_OVERLAP},
    {"fb_barrier_prim", PANVK_DEBUG_FB_BARRIER_PRIM},
+   {"flush_every_job", PANVK_DEBUG_FLUSH_EVERY_JOB},
    {NULL, 0},
 };
 

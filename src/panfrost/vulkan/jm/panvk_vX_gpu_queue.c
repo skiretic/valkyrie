@@ -34,6 +34,11 @@
 
 #include "util/libsync.h"
 
+/* LOCAL (Valkyrie, RP4-59): job bits of the rp4pro kernel's panfrost, not in
+ * the upstream uAPI header (see panvk_vX_device.c). */
+#define PANVK_PANFROST_JD_REQ_SKIP_CACHE_START (1u << 28)
+#define PANVK_PANFROST_JD_REQ_SKIP_CACHE_END (1u << 29)
+
 /* Report a job the kernel flagged as failed (fault or scheduler timeout), and
  * stop tracking the jobs once they have all signaled. */
 static VkResult
@@ -125,12 +130,98 @@ panvk_job_desc_size(const uint32_t *w)
    }
 }
 
+/* LOCAL (Valkyrie, RP4-59): skipping the kernel's per-job cache
+ * clean+invalidate inside one vkQueueSubmit.
+ *
+ * panfrost asks the job slot for an L2 clean+invalidate at the start and the
+ * end of every job. Inside one submit only the GPU reads what the jobs
+ * write, until the submit's out fence signals, and the L2 is shared by all
+ * shader cores and both job slots. So on a kernel that takes the rp4pro job
+ * bits (device->jm_skip_cache_flush):
+ *
+ * - SKIP_CACHE_START on every job but the first one of each job slot in the
+ *   submit. Jobs of one slot run in submit order, so every job starts after
+ *   the first job of its slot started, i.e. after a clean+invalidate that
+ *   came after everything the host wrote before vkQueueSubmit and after the
+ *   wait semaphores (each batch's first job waits for them). One per slot,
+ *   not one per submit: a vertex/tiler chain that only waits for older
+ *   fragment work (vtc_indep) can start before the submit's first fragment
+ *   job.
+ * - SKIP_CACHE_END on every job but the last one submitted. That job waits
+ *   for the job submitted before it (queue->sync) and every vertex/tiler
+ *   chain is waited for by its own fragment job, so it is the last to
+ *   complete: its end-of-job clean writes back what the whole submit wrote
+ *   before the out fence, the signal semaphores and vkQueueWaitIdle see it.
+ * - No skipping at all for a batch whose memory the host or another device
+ *   may touch while the submit is in flight: events (vkGetEventStatus /
+ *   host vkSetEvent), query writes (the host polls availability), imported
+ *   or exported BOs in its framebuffer or blit (WSI images, dma-bufs).
+ * - No skipping in a submit that re-issues a batch (the CPU rewrites job
+ *   descriptors after waiting for the previous job), or with PANVK_DEBUG
+ *   trace/sync/dump (the CPU reads descriptors back after each job).
+ *
+ * PANVK_DEBUG=flush_every_job turns it off (flush around every job, as
+ * before); the kernel side has panfrost.skip_cache_flush=0. */
+struct panvk_submit_flush {
+   bool enabled;
+   bool slot_started[2]; /* [0] fragment, [1] vertex/tiler */
+   const struct panvk_batch *last_batch;
+};
+
+static bool
+panvk_bo_is_shared(const struct pan_kmod_bo *bo)
+{
+   return bo && (bo->flags & (PAN_KMOD_BO_FLAG_EXPORTED |
+                              PAN_KMOD_BO_FLAG_IMPORTED));
+}
+
+static bool
+panvk_batch_keeps_flushes(const struct panvk_batch *batch)
+{
+   if (batch->host_reads ||
+       util_dynarray_num_elements(&batch->event_ops,
+                                  struct panvk_cmd_event_op))
+      return true;
+
+   for (unsigned i = 0; i < batch->fb.bo_count; i++) {
+      if (panvk_bo_is_shared(batch->fb.bos[i]))
+         return true;
+   }
+
+   return panvk_bo_is_shared(batch->blit.src) ||
+          panvk_bo_is_shared(batch->blit.dst);
+}
+
+static uint32_t
+panvk_submit_flush_bits(struct panvk_submit_flush *fl,
+                        const struct panvk_batch *batch, unsigned slot,
+                        bool last_job_of_batch)
+{
+   bool started = fl->slot_started[slot];
+
+   fl->slot_started[slot] = true;
+
+   if (!fl->enabled || panvk_batch_keeps_flushes(batch))
+      return 0;
+
+   uint32_t bits = 0;
+
+   if (started)
+      bits |= PANVK_PANFROST_JD_REQ_SKIP_CACHE_START;
+
+   if (!(last_job_of_batch && batch == fl->last_batch))
+      bits |= PANVK_PANFROST_JD_REQ_SKIP_CACHE_END;
+
+   return bits;
+}
+
 static VkResult
 panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
                          struct panvk_cmd_buffer *cmdbuf,
                          struct panvk_batch *batch, uint32_t *bos,
                          unsigned nr_bos, uint32_t *in_fences,
-                         unsigned nr_in_fences)
+                         unsigned nr_in_fences,
+                         struct panvk_submit_flush *flush)
 {
    struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
    struct panvk_physical_device *phys_dev =
@@ -266,7 +357,9 @@ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
          .out_sync = queue->sync,
          .jc = batch->vtc_jc.first_job,
          .requirements =
-            batch->needs_cycle_count ? PANFROST_JD_REQ_CYCLE_COUNT : 0,
+            (batch->needs_cycle_count ? PANFROST_JD_REQ_CYCLE_COUNT : 0) |
+            panvk_submit_flush_bits(flush, batch, 1,
+                                    !batch->frag_jc.first_job),
          .jm_ctx_handle = queue->jm_ctx,
       };
 
@@ -308,7 +401,8 @@ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
          .bo_handle_count = nr_bos,
          .out_sync = queue->sync,
          .jc = batch->frag_jc.first_job,
-         .requirements = PANFROST_JD_REQ_FS,
+         .requirements = PANFROST_JD_REQ_FS |
+                         panvk_submit_flush_bits(flush, batch, 0, true),
          .jm_ctx_handle = queue->jm_ctx,
       };
 
@@ -471,6 +565,30 @@ panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue, struct vk_queue_subm
       semaphores[i + 1] = syncobj->syncobj;
    }
 
+   /* LOCAL (Valkyrie, RP4-59): see struct panvk_submit_flush. */
+   struct panvk_submit_flush flush = {
+      .enabled = dev->jm_skip_cache_flush && !PANVK_DEBUG(TRACE) &&
+                 !PANVK_DEBUG(SYNC) && !PANVK_DEBUG(DUMP),
+   };
+
+   for (uint32_t j = 0; flush.enabled && j < submit->command_buffer_count;
+        ++j) {
+      for (uint32_t k = 0; k < j; ++k) {
+         if (submit->command_buffers[k] == submit->command_buffers[j])
+            flush.enabled = false;
+      }
+
+      struct panvk_cmd_buffer *cmdbuf =
+         container_of(submit->command_buffers[j], struct panvk_cmd_buffer, vk);
+
+      list_for_each_entry(struct panvk_batch, batch, &cmdbuf->batches, node) {
+         if (batch->issued)
+            flush.enabled = false;
+         if (batch->vtc_jc.first_job || batch->frag_jc.first_job)
+            flush.last_batch = batch;
+      }
+   }
+
    for (uint32_t j = 0; j < submit->command_buffer_count; ++j) {
       struct panvk_cmd_buffer *cmdbuf =
          container_of(submit->command_buffers[j], struct panvk_cmd_buffer, vk);
@@ -531,8 +649,9 @@ panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue, struct vk_queue_subm
 
          panvk_add_wait_event_syncobjs(batch, in_fences, &nr_in_fences);
 
-         VkResult result = panvk_queue_submit_batch(
-            queue, cmdbuf, batch, bos, nr_bos, in_fences, nr_in_fences);
+         VkResult result =
+            panvk_queue_submit_batch(queue, cmdbuf, batch, bos, nr_bos,
+                                     in_fences, nr_in_fences, &flush);
          if (result != VK_SUCCESS)
             return result;
 

@@ -64,6 +64,12 @@ struct panvk_batch {
    bool issued;
    bool needs_cycle_count;
 
+   /* LOCAL (Valkyrie, RP4-59): the batch writes memory the host may poll
+    * without waiting for a fence (query availability and results, written
+    * by WRITE_VALUE jobs), so its jobs keep the end-of-job cache clean, see
+    * panvk_per_arch(gpu_queue_submit). */
+   bool host_reads;
+
    /* LOCAL (Valkyrie V4): no dependency recorded between the previous batch
     * and this one needs this batch's vertex/tiler chain to wait for earlier
     * fragment work, see panvk_cmd_buffer::state.jm_no_frag_dep. */
