@@ -37,6 +37,7 @@ enum panvk_debug_flags {
    PANVK_DEBUG_NO_CRC = 1 << 19,
    PANVK_DEBUG_NO_FB_BARRIER = 1 << 20,
    PANVK_DEBUG_NO_BATCH_OVERLAP = 1 << 21,
+   PANVK_DEBUG_FB_BARRIER_PRIM = 1 << 22,
 };
 
 extern uint64_t panvk_debug;

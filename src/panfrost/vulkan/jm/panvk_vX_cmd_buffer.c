@@ -486,6 +486,44 @@ panvk_per_arch(EndCommandBuffer)(VkCommandBuffer commandBuffer)
     VK_ACCESS_2_COLOR_ATTACHMENT_READ_NONCOHERENT_BIT_EXT |                    \
     VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT)
 
+#define PANVK_COLOR_TILE_ACCESSES                                              \
+   (VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |                                   \
+    VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |                                    \
+    VK_ACCESS_2_COLOR_ATTACHMENT_READ_NONCOHERENT_BIT_EXT |                    \
+    VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT)
+
+#define PANVK_ZS_TILE_ACCESSES                                                 \
+   (VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |                           \
+    VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |                            \
+    VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT)
+
+/* Aspects whose tile-buffer accesses a tile-local dependency orders. Image
+ * barriers name them; for global memory barriers they follow from the
+ * accesses (an input attachment read may be colour or depth/stencil). */
+static VkImageAspectFlags
+dep_roa_aspects(VkPipelineStageFlags2 src_stages, VkAccessFlags2 src_access,
+                VkPipelineStageFlags2 dst_stages, VkAccessFlags2 dst_access,
+                VkImageAspectFlags image_aspects)
+{
+   if (image_aspects)
+      return image_aspects & (VK_IMAGE_ASPECT_COLOR_BIT |
+                              VK_IMAGE_ASPECT_DEPTH_BIT |
+                              VK_IMAGE_ASPECT_STENCIL_BIT);
+
+   src_stages = vk_expand_src_stage_flags2(src_stages);
+   dst_stages = vk_expand_dst_stage_flags2(dst_stages);
+   VkAccessFlags2 access = vk_filter_src_access_flags2(src_stages, src_access) |
+                           vk_filter_dst_access_flags2(dst_stages, dst_access);
+   VkImageAspectFlags aspects = 0;
+
+   if (access & PANVK_COLOR_TILE_ACCESSES)
+      aspects |= VK_IMAGE_ASPECT_COLOR_BIT;
+   if (access & PANVK_ZS_TILE_ACCESSES)
+      aspects |= VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+
+   return aspects;
+}
+
 static bool
 dep_is_tile_local(VkPipelineStageFlags2 src_stages,
                   VkAccessFlags2 src_access, VkPipelineStageFlags2 dst_stages,
@@ -519,8 +557,11 @@ dep_is_tile_local(VkPipelineStageFlags2 src_stages,
 }
 
 static bool
-barrier_is_tile_local(const VkDependencyInfo *info)
+barrier_is_tile_local(const VkDependencyInfo *info,
+                      VkImageAspectFlags *roa_aspects)
 {
+   *roa_aspects = 0;
+
    if (!(info->dependencyFlags & VK_DEPENDENCY_BY_REGION_BIT))
       return false;
 
@@ -533,6 +574,9 @@ barrier_is_tile_local(const VkDependencyInfo *info)
       if (!dep_is_tile_local(b->srcStageMask, b->srcAccessMask,
                              b->dstStageMask, b->dstAccessMask))
          return false;
+
+      *roa_aspects |= dep_roa_aspects(b->srcStageMask, b->srcAccessMask,
+                                      b->dstStageMask, b->dstAccessMask, 0);
    }
 
    for (uint32_t i = 0; i < info->imageMemoryBarrierCount; i++) {
@@ -545,9 +589,45 @@ barrier_is_tile_local(const VkDependencyInfo *info)
       if (!dep_is_tile_local(b->srcStageMask, b->srcAccessMask,
                              b->dstStageMask, b->dstAccessMask))
          return false;
+
+      *roa_aspects |= dep_roa_aspects(
+         b->srcStageMask, b->srcAccessMask, b->dstStageMask, b->dstAccessMask,
+         b->subresourceRange.aspectMask);
    }
 
    return true;
+}
+
+/* LOCAL (RP4-3): a tile-local in-pass barrier without any GPU command.
+ *
+ * The full-screen primitive barrier of cmd_fb_barrier() lands in every tile
+ * of the framebuffer, so every tile of a pass with such a barrier gets its
+ * attachments preloaded (the preload runs where a tile has primitives) and
+ * written back, and the dummy primitive is rasterized over the whole target
+ * once per barrier. On the GT4 barrier road that turned 76 small 640x448
+ * passes per frame into full-target load + store passes.
+ *
+ * The ordering the barrier asks for (fragments of later draws see the
+ * attachment writes of earlier fragments at the same pixel) is the
+ * ordering rasterization-order attachment access gives: tile-buffer reads
+ * (LD_TILE, used for every input attachment that is an attachment of the
+ * pass), blending and the ZS tests are ordered per pixel by the hardware,
+ * provided no later fragment may forward-pixel-kill an earlier one and ZS
+ * tile-buffer reads are not optimised. So the draws recorded after the
+ * barrier are packed as rasterization-order draws for the barrier's aspects
+ * (FPK off for colour, ZS_TILEBUF_READ_NO_OPT for depth/stencil), until the
+ * end of the pass. PANVK_DEBUG=fb_barrier_prim restores the primitive
+ * barrier, no_fb_barrier the batch split. */
+static void
+cmd_fb_barrier_roa(struct panvk_cmd_buffer *cmdbuf,
+                   VkImageAspectFlags aspects)
+{
+   /* Nothing was tiled in this batch yet: earlier batches complete before
+    * this batch's fragment job runs, so there is nothing to order. */
+   if (!cmdbuf->cur_batch->vtc_jc.first_tiler)
+      return;
+
+   cmdbuf->state.gfx.render.fb_barrier_roa |= aspects;
 }
 
 /* Emit a full-screen primitive barrier in every enabled layer of the current
@@ -721,10 +801,17 @@ panvk_per_arch(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
 
 #if PAN_ARCH == 9
+   VkImageAspectFlags roa_aspects;
    if (cmdbuf->cur_batch && cmdbuf->state.gfx.render.in_render_pass &&
-       !PANVK_DEBUG(NO_FB_BARRIER) && barrier_is_tile_local(pDependencyInfo) &&
-       cmd_fb_barrier(cmdbuf))
-      return;
+       !PANVK_DEBUG(NO_FB_BARRIER) &&
+       barrier_is_tile_local(pDependencyInfo, &roa_aspects)) {
+      if (!PANVK_DEBUG(FB_BARRIER_PRIM)) {
+         cmd_fb_barrier_roa(cmdbuf, roa_aspects);
+         return;
+      }
+      if (cmd_fb_barrier(cmdbuf))
+         return;
+   }
 #endif
 
    if (barrier_needs_frag_to_vtc_wait(pDependencyInfo))

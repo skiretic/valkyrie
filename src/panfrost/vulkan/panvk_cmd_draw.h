@@ -67,6 +67,12 @@ struct panvk_rendering_state {
     * command buffer. In-pass BY_REGION barriers use a primitive barrier
     * instead of a batch split (see CmdPipelineBarrier2). */
    bool in_render_pass;
+
+   /* LOCAL (v9 JM, RP4-3): aspects of the tile-local in-pass barriers
+    * recorded since CmdBeginRendering. Those barriers emit nothing; the
+    * draws after them are packed as rasterization-order draws for these
+    * aspects instead (see CmdPipelineBarrier2). */
+   VkImageAspectFlags fb_barrier_roa;
 #endif
 
    enum vk_rp_attachment_flags bound_attachments;

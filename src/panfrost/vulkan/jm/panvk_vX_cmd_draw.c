@@ -1448,9 +1448,12 @@ panvk_emit_tiler_dcd(struct panvk_cmd_buffer *cmdbuf,
          rt_read = color_attachment_read_mask(fs, &dyns->ial, rt_mask);
       }
 
-      bool roa_color =
-         cmdbuf->vk.dynamic_graphics_state.rasterization_order_access &
-         VK_IMAGE_ASPECT_COLOR_BIT;
+      /* LOCAL (RP4-3): tile-local in-pass barriers are implemented as
+       * rasterization-order access for the rest of the pass. */
+      const VkImageAspectFlags roa =
+         cmdbuf->vk.dynamic_graphics_state.rasterization_order_access |
+         cmdbuf->state.gfx.render.fb_barrier_roa;
+      bool roa_color = roa & VK_IMAGE_ASPECT_COLOR_BIT;
 
       cfg.flags_0.front_face_ccw =
          rs->front_face == VK_FRONT_FACE_COUNTER_CLOCKWISE;
@@ -1493,8 +1496,7 @@ panvk_emit_tiler_dcd(struct panvk_cmd_buffer *cmdbuf,
              s_attachment_read(fs, &dyns->ial))
             zs_read = PAN_EARLYZS_ZS_TILEBUF_READ_NO_OPT;
 
-         if (cmdbuf->vk.dynamic_graphics_state.rasterization_order_access &
-             (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT))
+         if (roa & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT))
             zs_read = PAN_EARLYZS_ZS_TILEBUF_READ_NO_OPT;
 
          struct pan_earlyzs_state earlyzs =
@@ -3124,6 +3126,7 @@ panvk_per_arch(CmdBeginRendering)(VkCommandBuffer commandBuffer,
 
       panvk_per_arch(cmd_init_render_state)(cmdbuf, pRenderingInfo);
       cmdbuf->state.gfx.render.fb.needs_load = !resuming;
+      state->render.fb_barrier_roa = 0;
    }
 
    if (!cmdbuf->cur_batch)
