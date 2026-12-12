@@ -33,6 +33,7 @@
 #include "drm-uapi/panfrost_drm.h"
 
 #include "util/libsync.h"
+#include "util/u_debug.h"
 
 /* LOCAL (Valkyrie, RP4-59): job bits of the rp4pro kernel's panfrost, not in
  * the upstream uAPI header (see panvk_vX_device.c). */
@@ -211,6 +212,17 @@ panvk_submit_flush_bits(struct panvk_submit_flush *fl,
 
    if (!(last_job_of_batch && batch == fl->last_batch))
       bits |= PANVK_PANFROST_JD_REQ_SKIP_CACHE_END;
+
+   /* DIAG (RP4-59): PANVK_JM_SKIP_MASK bit 0 vtc start, 1 vtc end, 2 frag
+    * start, 3 frag end (default all). */
+   static int mask = -1;
+   if (mask < 0)
+      mask = debug_get_num_option("PANVK_JM_SKIP_MASK", 15);
+   unsigned sh = slot == 1 ? 0 : 2;
+   if (!(mask & (1 << sh)))
+      bits &= ~PANVK_PANFROST_JD_REQ_SKIP_CACHE_START;
+   if (!(mask & (2 << sh)))
+      bits &= ~PANVK_PANFROST_JD_REQ_SKIP_CACHE_END;
 
    return bits;
 }
