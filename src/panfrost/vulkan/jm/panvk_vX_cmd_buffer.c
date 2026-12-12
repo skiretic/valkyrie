@@ -10,6 +10,7 @@
  */
 
 #include "genxml/gen_macros.h"
+#include "util/u_debug.h"
 
 #include "panvk_buffer.h"
 #include "panvk_cmd_alloc.h"
@@ -61,8 +62,36 @@ panvk_cmd_prepare_fragment_job(struct panvk_cmd_buffer *cmdbuf, uint64_t fbd)
       header.index = 1;
    }
 
-   pan_jc_add_job(&batch->frag_jc, MALI_JOB_TYPE_FRAGMENT, false, false, 0, 0,
-                  &job_ptr, false);
+   /* DIAG (RP4-59): PANVK_JM_FRAG_FLUSHJOB = cache flush job in front of the
+    * fragment job, payload bits: 1 clean LS, 2 inv LS, 4 inv other,
+    * 8 tiler clean, 16 tiler inv, 32 JM clean, 64 JM inv, 128 L2 clean,
+    * 256 L2 inv. 0 = none. */
+   static int fj = -1;
+   if (fj < 0)
+      fj = debug_get_num_option("PANVK_JM_FRAG_FLUSHJOB", 0);
+   unsigned frag_dep = 0;
+   if (fj) {
+      struct pan_ptr fl = panvk_cmd_alloc_desc(cmdbuf, CACHE_FLUSH_JOB);
+      if (!fl.gpu)
+         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      pan_section_pack(fl.cpu, CACHE_FLUSH_JOB, PAYLOAD, cf) {
+         cf.clean_shader_core_ls = fj & 1;
+         cf.invalidate_shader_core_ls = !!(fj & 2);
+         cf.invalidate_shader_core_other = !!(fj & 4);
+         cf.tiler_clean = !!(fj & 8);
+         cf.tiler_invalidate = !!(fj & 16);
+         cf.job_manager_clean = !!(fj & 32);
+         cf.job_manager_invalidate = !!(fj & 64);
+         cf.l2_clean = !!(fj & 128);
+         cf.l2_invalidate = !!(fj & 256);
+      }
+      frag_dep = pan_jc_add_job(&batch->frag_jc, MALI_JOB_TYPE_CACHE_FLUSH,
+                                false, false, 0, 0, &fl, false);
+      util_dynarray_append(&batch->jobs, fl.cpu);
+   }
+
+   pan_jc_add_job(&batch->frag_jc, MALI_JOB_TYPE_FRAGMENT, false, false,
+                  frag_dep, 0, &job_ptr, false);
    util_dynarray_append(&batch->jobs, job_ptr.cpu);
    return VK_SUCCESS;
 }
