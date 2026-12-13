@@ -188,6 +188,84 @@ panlib_draw_indexed_indirect_helper(
    *first_instance_sysval = cmd->firstInstance;
 }
 
+/* LOCAL (Valkyrie): set the grid of a compute job added as NOT_STARTED, or
+ * turn it into a NULL job when the grid is empty. Grids with more than one
+ * row use Y tasks (see jm_emit_gfx_cs()). */
+static void
+panlib_patch_compute_job(global uint8_t *job, global uint32_t *grid)
+{
+   const bool empty = grid[0] == 0 || grid[1] == 0 || grid[2] == 0;
+   struct mali_job_header_packed job_header;
+
+   pan_pack(&job_header, JOB_HEADER, cfg) {
+      cfg.type = empty ? MALI_JOB_TYPE_NULL : MALI_JOB_TYPE_COMPUTE;
+   }
+   pan_merge((global struct mali_job_header_packed *)job, &job_header,
+             JOB_HEADER);
+
+   if (empty)
+      return;
+
+   global struct mali_compute_payload_packed *payload =
+      (global struct mali_compute_payload_packed *)(job +
+         pan_section_offset(COMPUTE_JOB, PAYLOAD));
+
+   pan_unpack(payload, COMPUTE_PAYLOAD, unpacked);
+   pan_pack(payload, COMPUTE_PAYLOAD, cfg) {
+      memcpy(&cfg, &unpacked, sizeof(cfg));
+      cfg.workgroup_count_x = grid[0];
+      cfg.workgroup_count_y = grid[1];
+      cfg.workgroup_count_z = grid[2];
+      cfg.task_axis = (grid[1] > 1 || grid[2] > 1) ? MALI_TASK_AXIS_Y
+                                                    : MALI_TASK_AXIS_Z;
+   }
+}
+
+/* LOCAL (Valkyrie): geometry shader setup of an indirect draw on the v9 job
+ * manager. libpoly's poly_gs_setup_indirect() fills the vertex/geometry
+ * parameters, then this does what the CSF command stream does around it:
+ * the draw parameters of the software vertex shader (sysvals, per-instance
+ * attribute offsets) and the grids of its compute job and the GS job, which
+ * were added as NOT_STARTED. draw is a VkDraw[Indexed]IndirectCommand. */
+KERNEL(1)
+panlib_jm_gs_setup_indirect(global struct poly_vertex_params *vp,
+                            global struct poly_geometry_params *gp,
+                            global struct poly_heap *heap,
+                            constant uint32_t *draw,
+                            uint64_t index_buffer,
+                            uint64_t vs_outputs,
+                            global uint8_t *vs_job,
+                            global uint8_t *gs_job,
+                            global uint32_t *first_vertex_sysval,
+                            global uint32_t *first_instance_sysval,
+                            global struct mali_attribute_packed *attribs,
+                            global struct libpan_draw_helper_attrib_info *attrib_infos,
+                            uint32_t attribs_mask,
+                            uint32_t index_size_B,
+                            uint32_t index_buffer_range_el,
+                            uint32_t prim,
+                            uint32_t is_prefix_summing,
+                            uint32_t max_indices,
+                            uint32_t shape)
+{
+   poly_gs_setup_indirect(index_buffer, draw, vp, gp, heap, vs_outputs,
+                          index_size_B, index_buffer_range_el, prim,
+                          is_prefix_summing, max_indices, shape);
+
+   const uint32_t first_vertex = index_size_B ? draw[3] : draw[2];
+   const uint32_t first_instance = index_size_B ? draw[4] : draw[3];
+
+   *first_vertex_sysval = first_vertex;
+   *first_instance_sysval = first_instance;
+   panlib_patch_instance_attribs(attribs, attrib_infos, attribs_mask,
+                                 first_instance);
+
+   if (vs_job)
+      panlib_patch_compute_job(vs_job, vp->grid);
+   if (gs_job)
+      panlib_patch_compute_job(gs_job, gp->grid);
+}
+
 /* LOCAL (Valkyrie, vertexPipelineStoresAndAtomics on v9): widen the vertex
  * guard range of an indexed draw (vs.vertex_range_min/max, set to the empty
  * range UINT32_MAX/0 on the CPU) to the min/max vertex ID the draw uses, so

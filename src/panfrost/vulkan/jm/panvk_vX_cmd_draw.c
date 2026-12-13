@@ -2075,6 +2075,9 @@ static VkResult
 jm_prepare_poly(struct panvk_cmd_buffer *cmdbuf,
                 const struct panvk_draw_info *draw)
 {
+   /* Indirect: the counts, the index buffer offset and the VS output buffer
+    * (heap) come from panlib_jm_gs_setup_indirect. */
+   const bool indirect = draw->indirect.buffer_dev_addr != 0;
    const struct panvk_shader *gs = cmdbuf->state.gfx.gs.shader;
    const struct panvk_shader_variant *vs =
       panvk_sw_vs_variant(cmdbuf->state.gfx.vs.shader);
@@ -2086,7 +2089,7 @@ jm_prepare_poly(struct panvk_cmd_buffer *cmdbuf,
    struct poly_vertex_params *vp = &cmdbuf->state.gfx.poly.vp;
    poly_vertex_params_init(vp, vs->info.outputs_written, wg_size);
 
-   if (draw->index.index_size) {
+   if (draw->index.index_size && !indirect) {
       /* JM keeps the index offset in bytes, libpoly wants elements. */
       uint32_t range_el = draw->index.buffer_size / draw->index.index_size;
       uint32_t offset_el = draw->index.offset / draw->index.index_size;
@@ -2099,17 +2102,21 @@ jm_prepare_poly(struct panvk_cmd_buffer *cmdbuf,
                                                              offset_el);
    }
 
-   poly_vertex_params_set_draw(vp, draw->vertex.count, draw->instance.count);
+   if (!indirect) {
+      poly_vertex_params_set_draw(vp, draw->vertex.count,
+                                  draw->instance.count);
 
-   const uint32_t vb_size = poly_tcs_in_size(
-      draw->vertex.count * draw->instance.count + JM_GS_VS_OUT_PAD_VERTICES,
-      vs->info.outputs_written);
-   struct pan_ptr vb = panvk_cmd_alloc_dev_mem(cmdbuf, desc, vb_size, 16);
-   if (vb_size && !vb.gpu)
-      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      const uint32_t vb_size = poly_tcs_in_size(
+         draw->vertex.count * draw->instance.count +
+            JM_GS_VS_OUT_PAD_VERTICES,
+         vs->info.outputs_written);
+      struct pan_ptr vb = panvk_cmd_alloc_dev_mem(cmdbuf, desc, vb_size, 16);
+      if (vb_size && !vb.gpu)
+         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 
-   /* No outputs: point at the sink to trap the (undefined) reads. */
-   vp->output_buffer = vb_size ? vb.gpu : PAN_SHADER_OOB_ADDRESS;
+      /* No outputs: point at the sink to trap the (undefined) reads. */
+      vp->output_buffer = vb_size ? vb.gpu : PAN_SHADER_OOB_ADDRESS;
+   }
 
    struct pan_ptr vp_mem =
       panvk_cmd_upload_dev_mem(cmdbuf, desc, vp, sizeof(*vp), 8);
@@ -2120,10 +2127,17 @@ jm_prepare_poly(struct panvk_cmd_buffer *cmdbuf,
 
    struct poly_geometry_params *gp = &cmdbuf->state.gfx.poly.gp;
    poly_geometry_params_init(gp, draw->prim, wg_size);
-   poly_geometry_params_set_draw(gp, draw->prim, gsi->shape, gsi->max_indices,
-                                 draw->vertex.count, draw->instance.count);
+   if (indirect) {
+      if (gsi->shape != POLY_GS_SHAPE_DYNAMIC_INDEXED)
+         gp->draw.index_count =
+            poly_gs_rast_vertices(gsi->shape, gsi->max_indices, 1, 0);
+   } else {
+      poly_geometry_params_set_draw(gp, draw->prim, gsi->shape,
+                                    gsi->max_indices, draw->vertex.count,
+                                    draw->instance.count);
+   }
 
-   if (gsi->shape == POLY_GS_SHAPE_DYNAMIC_INDEXED) {
+   if (gsi->shape == POLY_GS_SHAPE_DYNAMIC_INDEXED && !indirect) {
       struct pan_ptr ib = panvk_cmd_alloc_dev_mem(
          cmdbuf, desc,
          MAX2(gp->draw.index_count, 1) * poly_gs_index_size(gsi->shape),
@@ -2154,15 +2168,15 @@ jm_prepare_poly(struct panvk_cmd_buffer *cmdbuf,
    return VK_SUCCESS;
 }
 
-/* Add a compute job running a graphics-stage compute variant (SW VS, GS
- * main) with 1x1x1 workgroups over grid. Returns the job index, 0 on
- * error (and the command buffer is put in the error state).
- */
-static unsigned
-jm_launch_gfx_cs(struct panvk_cmd_buffer *cmdbuf,
-                 const struct panvk_shader_variant *cs,
-                 const struct panvk_shader_desc_state *cs_desc_state,
-                 const uint32_t grid[3], unsigned dep)
+/* Emit (not yet add to the job chain) a compute job running a
+ * graphics-stage compute variant (SW VS, GS main) with 1x1x1 workgroups over
+ * grid; grid is patched on the GPU for indirect draws. Returns a null job
+ * on error (and the command buffer is put in the error state). */
+static struct pan_ptr
+jm_emit_gfx_cs(struct panvk_cmd_buffer *cmdbuf,
+               const struct panvk_shader_variant *cs,
+               const struct panvk_shader_desc_state *cs_desc_state,
+               const uint32_t grid[3], uint64_t *push_uniforms_out)
 {
    struct panvk_batch *batch = cmdbuf->cur_batch;
    struct pan_ptr push_uniforms;
@@ -2170,11 +2184,14 @@ jm_launch_gfx_cs(struct panvk_cmd_buffer *cmdbuf,
    VkResult result = panvk_per_arch(cmd_prepare_gfx_push_uniforms)(
       cmdbuf, cs, &push_uniforms, 1);
    if (result != VK_SUCCESS)
-      return 0;
+      return (struct pan_ptr){0};
 
    struct pan_ptr job = panvk_cmd_alloc_desc(cmdbuf, COMPUTE_JOB);
    if (!job.gpu)
-      return 0;
+      return (struct pan_ptr){0};
+
+   if (push_uniforms_out)
+      *push_uniforms_out = push_uniforms.gpu;
 
    util_dynarray_append(&batch->jobs, job.cpu);
 
@@ -2207,8 +2224,22 @@ jm_launch_gfx_cs(struct panvk_cmd_buffer *cmdbuf,
                                                     : MALI_TASK_AXIS_Z;
    }
 
-   return pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_COMPUTE, false, false,
-                         dep, 0, &job, false);
+   return job;
+}
+
+/* Add a compute job of jm_emit_gfx_cs(). Returns the job index, 0 on error. */
+static unsigned
+jm_launch_gfx_cs(struct panvk_cmd_buffer *cmdbuf,
+                 const struct panvk_shader_variant *cs,
+                 const struct panvk_shader_desc_state *cs_desc_state,
+                 const uint32_t grid[3], unsigned dep)
+{
+   struct pan_ptr job = jm_emit_gfx_cs(cmdbuf, cs, cs_desc_state, grid, NULL);
+   if (!job.gpu)
+      return 0;
+
+   return pan_jc_add_job(&cmdbuf->cur_batch->vtc_jc, MALI_JOB_TYPE_COMPUTE,
+                         false, false, dep, 0, &job, false);
 }
 
 /* Run the SW VS and the GS of a direct draw and turn *draw into the draw of
@@ -2229,16 +2260,19 @@ jm_launch_gs(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw,
    const struct panvk_shader_variant *main = panvk_main_gs_variant(gs);
    unsigned job = *dep;
 
-   if (vs->bin_size && vp->grid[0] && vp->grid[1]) {
+   const uint32_t vs_grid[3] = {vp->grid[0], vp->grid[1], vp->grid[2]};
+   const uint32_t gs_grid[3] = {gp->grid[0], gp->grid[1], gp->grid[2]};
+
+   if (vs->bin_size && vs_grid[0] && vs_grid[1]) {
       job = jm_launch_gfx_cs(cmdbuf, vs, &cmdbuf->state.gfx.vs.desc,
-                             vp->grid, job);
+                             vs_grid, job);
       if (!job)
          return false;
    }
 
-   if (main->bin_size && gp->grid[0] && gp->grid[1]) {
+   if (main->bin_size && gs_grid[0] && gs_grid[1]) {
       job = jm_launch_gfx_cs(cmdbuf, main, &cmdbuf->state.gfx.gs.desc,
-                             gp->grid, job);
+                             gs_grid, job);
       if (!job)
          return false;
    }
@@ -2632,6 +2666,11 @@ panvk_draw_add_index_range_job(struct panvk_cmd_buffer *cmdbuf,
 }
 #endif
 
+#if PAN_ARCH == 9
+static void jm_draw_gs_indirect(struct panvk_cmd_buffer *cmdbuf,
+                                struct panvk_draw_data *draw);
+#endif
+
 static void
 panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
 {
@@ -2649,8 +2688,7 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
       return;
 
    if (gs && draw->info.index.index_size && draw->info.index.restart_enable) {
-      /* TODO: unroll restarts (libpoly unroll_restart kernel). */
-      mesa_logw_once("panvk/v9: GS draw with primitive restart dropped");
+      jm_draw_gs_indirect(cmdbuf, draw);
       return;
    }
 #else
@@ -2791,11 +2829,13 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
    clear_dirty_after_draw(cmdbuf);
 }
 
-static void
-panvk_cmd_draw_indirect(struct panvk_cmd_buffer *cmdbuf,
-                        struct panvk_draw_data *draw)
-{
 #if PAN_ARCH == 9
+/* Indirect draw of the hardware VS. first_dep is a job of the current batch
+ * the draw must wait on (the GS jobs of jm_draw_gs_indirect()), or 0. */
+static void
+jm_draw_indirect(struct panvk_cmd_buffer *cmdbuf,
+                 struct panvk_draw_data *draw, unsigned first_dep)
+{
    const struct panvk_shader_variant *vs =
       get_hw_vs(cmdbuf);
    VkResult result;
@@ -2804,12 +2844,6 @@ panvk_cmd_draw_indirect(struct panvk_cmd_buffer *cmdbuf,
    if (!panvk_priv_mem_check_alloc(vs->spds.pos_points) &&
        !panvk_priv_mem_check_alloc(vs->spds.pos_triangles))
       return;
-
-   if (cmdbuf->state.gfx.gs.shader) {
-      /* TODO: libpoly gs_setup_indirect kernel. */
-      mesa_logw_once("panvk/v9: indirect GS draw dropped");
-      return;
-   }
 
    /* Needs to be done before get_fs() is called because it depends on
     * fs.required being initialized.
@@ -2824,9 +2858,14 @@ panvk_cmd_draw_indirect(struct panvk_cmd_buffer *cmdbuf,
    cmdbuf->state.gfx.vi.base_instance = 0;
    gfx_state_set_dirty(cmdbuf, BASE_INSTANCE);
 
+   struct panvk_batch *first_dep_batch = cmdbuf->cur_batch;
    result = prepare_draw(cmdbuf, draw);
    if (result != VK_SUCCESS)
       return;
+
+   /* A new batch runs after the one holding first_dep. */
+   if (cmdbuf->cur_batch != first_dep_batch)
+      first_dep = 0;
 
    const uint32_t attribs_mask =
       cmdbuf->state.gfx.vi.attribs_changing_on_base_instance;
@@ -2902,7 +2941,7 @@ panvk_cmd_draw_indirect(struct panvk_cmd_buffer *cmdbuf,
          draw->info.index.index_size
             ? draw->info.index.buffer_size / draw->info.index.index_size
             : 0,
-         0);
+         first_dep);
       uint64_t range_min_sysval = 0x8ull << 60;
       uint64_t range_max_sysval = 0x8ull << 60;
       if (shader_uses_sysval(vs, graphics, vs.vertex_range_min)) {
@@ -2972,6 +3011,268 @@ panvk_cmd_draw_indirect(struct panvk_cmd_buffer *cmdbuf,
     * helper): make the next draw emit its own.
     */
    cmdbuf->state.gfx.vi.base_instance = UINT32_MAX;
+}
+
+/* GS draw through the libpoly indirect path: indirect draws, and direct
+ * draws with primitive restart (unrolled by panlib_unroll_restart, which
+ * makes them indirect). The jobs, chained through dependency 1:
+ *
+ *   [poly heap reset] -> [unroll_restart] -> panlib_jm_gs_setup_indirect ->
+ *   SW VS (grid patched) -> GS main (grid patched) -> rasterization draw
+ *   (jm_draw_indirect() on gp->draw).
+ */
+static void
+jm_draw_gs_indirect(struct panvk_cmd_buffer *cmdbuf,
+                    struct panvk_draw_data *draw)
+{
+   struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+   const struct panvk_shader *gs = cmdbuf->state.gfx.gs.shader;
+   const struct poly_gs_info *gsi = &gs->gs_info;
+   const struct panvk_shader_variant *vs =
+      panvk_sw_vs_variant(cmdbuf->state.gfx.vs.shader);
+   const struct panvk_shader_variant *main = panvk_main_gs_variant(gs);
+   const struct panvk_shader_variant *rast = get_hw_vs(cmdbuf);
+   VkResult result;
+
+   if (!panvk_priv_mem_check_alloc(gsi->mode == MESA_PRIM_POINTS
+                                      ? rast->spds.pos_points
+                                      : rast->spds.pos_triangles))
+      return;
+
+   if (draw->info.indirect.draw_count > 1 ||
+       draw->info.indirect.count_buffer_dev_addr) {
+      mesa_logw_once("panvk/v9: multi-draw indirect GS draw dropped");
+      return;
+   }
+
+   cmdbuf->state.gfx.fs.required =
+      fs_required(&cmdbuf->state.gfx, &cmdbuf->vk.dynamic_graphics_state);
+
+   /* firstInstance is applied on the GPU (see jm_draw_indirect()). */
+   cmdbuf->state.gfx.vi.base_instance = 0;
+   gfx_state_set_dirty(cmdbuf, BASE_INSTANCE);
+
+   const uint64_t heap_state = panvk_priv_mem_dev_addr(dev->poly_heap.state);
+   const uint64_t heap_base = dev->poly_heap.buffer->addr.dev;
+   const uint64_t heap_size = dev->poly_heap.buffer->bo->size;
+
+   /* Primitive restart: the unrolled draw is an indexed indirect draw of the
+    * decomposed primitive, from an index buffer in the poly heap. */
+   const struct panvk_draw_info in_info = draw->info;
+   uint64_t unrolled_draw = 0;
+   if (in_info.index.index_size && in_info.index.restart_enable) {
+      uint64_t in_draw = in_info.indirect.buffer_dev_addr;
+      if (!in_draw) {
+         const VkDrawIndexedIndirectCommand cmd = {
+            .indexCount = in_info.vertex.count,
+            .instanceCount = in_info.instance.count,
+            .firstIndex = in_info.index.offset / in_info.index.index_size,
+            .vertexOffset = in_info.vertex.base,
+            .firstInstance = in_info.instance.base,
+         };
+         in_draw = panvk_cmd_upload_dev_mem(cmdbuf, desc, &cmd, sizeof(cmd),
+                                            4).gpu;
+         if (!in_draw)
+            return;
+      }
+
+      struct pan_ptr out = panvk_cmd_alloc_dev_mem(
+         cmdbuf, desc, sizeof(VkDrawIndexedIndirectCommand), 4);
+      if (!out.gpu)
+         return;
+
+      draw->info = (struct panvk_draw_info){
+         .index.index_size = in_info.index.index_size,
+         .index.buffer_dev_addr = heap_base,
+         .index.buffer_size = heap_size,
+         .indirect.buffer_dev_addr = out.gpu,
+         .indirect.draw_count = 1,
+         .prim = u_decomposed_prim(in_info.prim),
+      };
+      unrolled_draw = in_draw;
+   } else if (!in_info.indirect.buffer_dev_addr) {
+      UNREACHABLE("direct GS draws without restart go through jm_launch_gs");
+   }
+
+   result = jm_prepare_poly(cmdbuf, &draw->info);
+   if (result != VK_SUCCESS)
+      return;
+
+   result = prepare_draw(cmdbuf, draw);
+   if (result != VK_SUCCESS)
+      return;
+
+   struct panvk_batch *batch = cmdbuf->cur_batch;
+   unsigned dep = 0;
+
+   result = panvk_per_arch(cmd_init_poly_heap)(cmdbuf, &dep);
+   if (result != VK_SUCCESS) {
+      vk_command_buffer_set_error(&cmdbuf->vk, result);
+      return;
+   }
+
+   struct panvk_precomp_ctx precomp_ctx = panvk_per_arch(precomp_cs)(cmdbuf);
+
+   if (unrolled_draw) {
+      const struct vk_dynamic_graphics_state *dyns =
+         &cmdbuf->vk.dynamic_graphics_state;
+      struct panlib_unroll_restart_args unroll = {
+         .out_draw = draw->info.indirect.buffer_dev_addr,
+         .heap = heap_state,
+         .in_draw = unrolled_draw,
+         .index_buffer = in_info.index.buffer_dev_addr,
+         .index_buffer_range_el =
+            in_info.index.buffer_size / in_info.index.index_size,
+         .index_size_log2 = util_logbase2(in_info.index.index_size),
+         .restart_index = u_uintN_max(in_info.index.index_size * 8),
+         .flatshade_first = dyns->rs.provoking_vertex ==
+                            VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT,
+      };
+      panlib_unroll_restart_struct(&precomp_ctx,
+                                   panlib_1d_with_jm_deps(1, dep, 0),
+                                   PANLIB_BARRIER_NONE, unroll,
+                                   poly_compact_prim(in_info.prim));
+      dep = batch->vtc_jc.job_index;
+   }
+
+   /* Compute jobs first (grid patched by the setup job), added after it. */
+   static const uint32_t no_grid[3] = {1, 1, 1};
+   uint64_t vs_push = 0;
+   struct pan_ptr vs_job = {0}, gs_job = {0};
+
+   if (vs->bin_size) {
+      vs_job = jm_emit_gfx_cs(cmdbuf, vs, &cmdbuf->state.gfx.vs.desc,
+                              no_grid, &vs_push);
+      if (!vs_job.gpu)
+         return;
+   }
+
+   if (main->bin_size) {
+      gs_job = jm_emit_gfx_cs(cmdbuf, main, &cmdbuf->state.gfx.gs.desc,
+                              no_grid, NULL);
+      if (!gs_job.gpu)
+         return;
+   }
+
+   uint64_t first_vertex_sysval = 0x8ull << 60;
+   uint64_t first_instance_sysval = 0x8ull << 60;
+   if (vs_job.gpu && shader_uses_sysval(vs, graphics, vs.first_vertex)) {
+      first_vertex_sysval =
+         vs_push + shader_remapped_sysval_offset(
+                      vs, sysval_offset(graphics, vs.first_vertex));
+   }
+   if (vs_job.gpu && shader_uses_sysval(vs, graphics, vs.base_instance)) {
+      first_instance_sysval =
+         vs_push + shader_remapped_sysval_offset(
+                      vs, sysval_offset(graphics, vs.base_instance));
+   }
+
+   const uint32_t attribs_mask =
+      cmdbuf->state.gfx.vi.attribs_changing_on_base_instance;
+   uint64_t attribs_dev_addr = 0, attrib_infos_dev_addr = 0;
+   if (attribs_mask) {
+      const struct vk_dynamic_graphics_state *dyns =
+         &cmdbuf->vk.dynamic_graphics_state;
+      struct pan_ptr infos = panvk_cmd_alloc_dev_mem(
+         cmdbuf, desc,
+         MAX_VS_ATTRIBS * sizeof(struct libpan_draw_helper_attrib_info), 8);
+      if (!infos.gpu)
+         return;
+
+      struct libpan_draw_helper_attrib_info *info = infos.cpu;
+      u_foreach_bit(i, attribs_mask) {
+         const struct vk_vertex_attribute_state *attrib =
+            &dyns->vi->attributes[i];
+         info[i] = (struct libpan_draw_helper_attrib_info){
+            .base_offset = attrib->offset,
+            .stride = dyns->vi_binding_strides[attrib->binding],
+         };
+      }
+
+      attribs_dev_addr = cmdbuf->state.gfx.vs.desc.driver_set.dev_addr;
+      attrib_infos_dev_addr = infos.gpu;
+   }
+
+   const struct panlib_jm_gs_setup_indirect_args setup = {
+      .vp = cmdbuf->state.gfx.poly.vp_addr,
+      .gp = cmdbuf->state.gfx.poly.gp_addr,
+      .heap = heap_state,
+      .draw = draw->info.indirect.buffer_dev_addr,
+      .index_buffer = draw->info.index.buffer_dev_addr,
+      .vs_outputs = vs->info.outputs_written,
+      .vs_job = vs_job.gpu,
+      .gs_job = gs_job.gpu,
+      .first_vertex_sysval = first_vertex_sysval,
+      .first_instance_sysval = first_instance_sysval,
+      .attribs = attribs_dev_addr,
+      .attrib_infos = attrib_infos_dev_addr,
+      .attribs_mask = attribs_mask,
+      .index_size_B = draw->info.index.index_size,
+      .index_buffer_range_el =
+         draw->info.index.index_size
+            ? draw->info.index.buffer_size / draw->info.index.index_size
+            : 0,
+      .prim = draw->info.prim,
+      .is_prefix_summing = gsi->prefix_sum,
+      .max_indices = gsi->max_indices,
+      .shape = gsi->shape,
+   };
+   panlib_jm_gs_setup_indirect_struct(&precomp_ctx,
+                                      panlib_1d_with_jm_deps(1, dep, 0),
+                                      PANLIB_BARRIER_JM_SUPPRESS_PREFETCH,
+                                      setup);
+   dep = batch->vtc_jc.job_index;
+
+   if (vs_job.gpu) {
+      util_dynarray_append(&batch->jobs, vs_job.cpu);
+      dep = pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_NOT_STARTED, false,
+                           false, dep, 0, &vs_job, false);
+   }
+   if (gs_job.gpu) {
+      util_dynarray_append(&batch->jobs, gs_job.cpu);
+      dep = pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_NOT_STARTED, false,
+                           false, dep, 0, &gs_job, false);
+   }
+
+   /* The rasterization draw: gp->draw is a VkDraw[Indexed]IndirectCommand
+    * (firstInstance and vertexOffset zero). */
+   struct panvk_draw_data rast_draw = {
+      .info = {
+         .indirect.buffer_dev_addr = cmdbuf->state.gfx.poly.gp_addr +
+                                     offsetof(struct poly_geometry_params,
+                                              draw),
+         .indirect.draw_count = 1,
+         .prim = gsi->mode,
+      },
+   };
+   if (gsi->shape == POLY_GS_SHAPE_DYNAMIC_INDEXED) {
+      rast_draw.info.index.buffer_dev_addr = heap_base;
+      rast_draw.info.index.buffer_size = heap_size;
+   } else if (gsi->shape == POLY_GS_SHAPE_STATIC_INDEXED) {
+      rast_draw.info.index.buffer_dev_addr =
+         cmdbuf->state.gfx.poly.gp.output_index_buffer;
+      rast_draw.info.index.buffer_size =
+         gsi->max_indices * poly_gs_index_size(gsi->shape);
+   }
+   if (poly_gs_indexed(gsi->shape)) {
+      rast_draw.info.index.index_size = poly_gs_index_size(gsi->shape);
+      rast_draw.info.index.restart_enable = true;
+   }
+
+   gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
+   jm_draw_indirect(cmdbuf, &rast_draw, dep);
+}
+#endif
+
+static void
+panvk_cmd_draw_indirect(struct panvk_cmd_buffer *cmdbuf,
+                        struct panvk_draw_data *draw)
+{
+#if PAN_ARCH == 9
+   if (cmdbuf->state.gfx.gs.shader)
+      jm_draw_gs_indirect(cmdbuf, draw);
+   else
+      jm_draw_indirect(cmdbuf, draw, 0);
 #else
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    const struct panvk_shader_variant *vs =

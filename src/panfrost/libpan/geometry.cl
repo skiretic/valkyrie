@@ -6,7 +6,7 @@
 #include "poly/cl/restart.h"
 #include "poly/geometry.h"
 
-#if PAN_ARCH >= 10
+#if PAN_ARCH >= 9
 KERNEL(16)
 panlib_unroll_restart(global uint32_t *out_draw,
                       global struct poly_heap *heap,
