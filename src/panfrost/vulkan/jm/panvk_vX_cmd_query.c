@@ -60,6 +60,20 @@ panvk_emit_write_job(struct panvk_cmd_buffer *cmd, struct panvk_batch *batch,
    batch->host_reads = true;
 }
 
+/* Queries written inside a multiview render pass take one slot per view.
+ * render.view_mask keeps the mask of the last pass after vkCmdEndRendering,
+ * so outside a pass it must not count: a timestamp or query recorded after
+ * a multiview pass would write past its query (out of the pool for the last
+ * one). */
+static uint32_t
+query_view_count(const struct panvk_cmd_buffer *cmd)
+{
+   if (!cmd->state.gfx.render.in_render_pass)
+      return 1;
+
+   return MAX2(1, util_bitcount(cmd->state.gfx.render.view_mask));
+}
+
 static struct panvk_batch *
 open_batch(struct panvk_cmd_buffer *cmd, bool *had_batch)
 {
@@ -128,8 +142,7 @@ panvk_per_arch(CmdWriteTimestamp2)(VkCommandBuffer commandBuffer,
    /* Query commands execute in submission order. */
    panvk_cmd_jm_add_frag_dep(cmd);
    VK_FROM_HANDLE(panvk_query_pool, pool, queryPool);
-   const uint32_t n_views =
-      MAX2(1, util_bitcount(cmd->state.gfx.render.view_mask));
+   const uint32_t n_views = query_view_count(cmd);
 
    /* Close to ensure previous work is done before the timestamp is taken */
    bool end_sync = cmd->cur_batch != NULL;
@@ -162,8 +175,7 @@ panvk_per_arch(CmdBeginQueryIndexedEXT)(VkCommandBuffer commandBuffer,
    /* Query commands execute in submission order. */
    panvk_cmd_jm_add_frag_dep(cmd);
    VK_FROM_HANDLE(panvk_query_pool, pool, queryPool);
-   const uint32_t n_views =
-      MAX2(1, util_bitcount(cmd->state.gfx.render.view_mask));
+   const uint32_t n_views = query_view_count(cmd);
 
    /* TODO: transform feedback */
    assert(index == 0);
@@ -213,8 +225,7 @@ panvk_per_arch(CmdEndQueryIndexedEXT)(VkCommandBuffer commandBuffer,
    /* Query commands execute in submission order. */
    panvk_cmd_jm_add_frag_dep(cmd);
    VK_FROM_HANDLE(panvk_query_pool, pool, queryPool);
-   const uint32_t n_views =
-      MAX2(1, util_bitcount(cmd->state.gfx.render.view_mask));
+   const uint32_t n_views = query_view_count(cmd);
 
    /* TODO: transform feedback */
    assert(index == 0);

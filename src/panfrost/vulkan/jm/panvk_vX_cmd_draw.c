@@ -200,8 +200,11 @@ translate_stencil_op(VkStencilOp in)
 static void
 prepare_vi(struct panvk_cmd_buffer *cmdbuf)
 {
+   /* The mask depends on the binding strides too (dynamic strides set by
+    * vkCmdBindVertexBuffers2 may go from 0 to non-zero without VI changing). */
    if (!dyn_gfx_state_dirty(cmdbuf, VI) &&
-       !dyn_gfx_state_dirty(cmdbuf, VI_BINDINGS_VALID))
+       !dyn_gfx_state_dirty(cmdbuf, VI_BINDINGS_VALID) &&
+       !dyn_gfx_state_dirty(cmdbuf, VI_BINDING_STRIDES))
       return;
 
    const struct vk_dynamic_graphics_state *dyns =
