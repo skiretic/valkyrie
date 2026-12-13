@@ -23,6 +23,12 @@
 #define MAX_DYNAMIC_UNIFORM_BUFFERS   16
 #define MAX_DYNAMIC_STORAGE_BUFFERS   8
 #define MAX_PUSH_DESCS                32
+/* maxPushDescriptors counts Vulkan descriptors, but a push set stores
+ * hardware descriptors: a combined image sampler takes one per texture plane
+ * plus one per sampler (up to 3 + 2 with YCbCr conversion, see
+ * panvk_get_desc_stride()). Size the push storage for the worst case, or a
+ * valid layout with more than 16 combined image samplers overflows it. */
+#define MAX_PUSH_DESC_HW_SLOTS        (MAX_PUSH_DESCS * 5)
 #define MAX_INLINE_UNIFORM_BLOCK_SIZE (1 << 16)
 #define MAX_DYNAMIC_BUFFERS                                                    \
    (MAX_DYNAMIC_UNIFORM_BUFFERS + MAX_DYNAMIC_STORAGE_BUFFERS)

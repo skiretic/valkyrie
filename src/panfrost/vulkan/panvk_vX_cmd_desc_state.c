@@ -400,6 +400,7 @@ push_desc_set_write(struct panvk_cmd_buffer *cmd,
    if (!push_set)
       return;
 
+   assert(set_layout->desc_count <= MAX_PUSH_DESC_HW_SLOTS);
    push_set->layout = set_layout;
    push_set->desc_count = set_layout->desc_count;
 
@@ -453,6 +454,7 @@ panvk_per_arch(CmdPushDescriptorSetWithTemplate2KHR)(
    if (!push_set)
       return;
 
+   assert(set_layout->desc_count <= MAX_PUSH_DESC_HW_SLOTS);
    push_set->layout = set_layout;
    push_set->desc_count = set_layout->desc_count;
 
