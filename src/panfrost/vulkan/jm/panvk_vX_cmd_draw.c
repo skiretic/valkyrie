@@ -2089,6 +2089,10 @@ jm_prepare_poly(struct panvk_cmd_buffer *cmdbuf,
    struct poly_vertex_params *vp = &cmdbuf->state.gfx.poly.vp;
    poly_vertex_params_init(vp, vs->info.outputs_written, wg_size);
 
+   /* The index size is needed by the SW VS for indirect draws too; the
+    * setup kernel only fills the buffer address and range. */
+   vp->index_size_B = draw->index.index_size;
+
    if (draw->index.index_size && !indirect) {
       /* JM keeps the index offset in bytes, libpoly wants elements. */
       uint32_t range_el = draw->index.buffer_size / draw->index.index_size;
