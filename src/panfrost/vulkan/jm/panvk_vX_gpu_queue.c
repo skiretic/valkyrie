@@ -258,7 +258,12 @@ panvk_submit_flush_bits(struct panvk_submit_flush *fl,
  * waiting only for the previous batch on it. Shared (imported or exported)
  * BOs stay out too: listing them would order our jobs after other processes'
  * use of them (the compositor's); the batches that render to or blit them
- * list them, as before. */
+ * list them, as before.
+ *
+ * dev->live_bos.lock is held from the copy of the handles until the batch's
+ * ioctls are done: another thread may free memory (or a driver BO) this
+ * submit does not use, and a handle closed in between makes PANFROST_SUBMIT
+ * fail (ENOENT) and the queue lost. */
 static void
 panvk_queue_add_submit_bo(struct panvk_gpu_queue *queue, uint32_t handle)
 {
@@ -291,12 +296,13 @@ panvk_queue_reset_submit_bos(struct panvk_gpu_queue *queue)
    util_dynarray_clear(&queue->submit_bos);
 }
 
+/* Called with dev->live_bos.lock held. */
 static void
-panvk_queue_refresh_live_bos(struct panvk_gpu_queue *queue)
+panvk_queue_refresh_live_bos_locked(struct panvk_gpu_queue *queue)
 {
    struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
 
-   simple_mtx_lock(&dev->live_bos.lock);
+   simple_mtx_assert_locked(&dev->live_bos.lock);
 
    if (queue->live_bos_gen != dev->live_bos.gen) {
       util_dynarray_clear(&queue->live_bos);
@@ -308,8 +314,6 @@ panvk_queue_refresh_live_bos(struct panvk_gpu_queue *queue)
 
       queue->live_bos_gen = dev->live_bos.gen;
    }
-
-   simple_mtx_unlock(&dev->live_bos.lock);
 }
 
 static VkResult
@@ -703,9 +707,6 @@ panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue, struct vk_queue_subm
       }
    }
 
-   /* Re-issued batches list them too, see panvk_queue_add_submit_bo(). */
-   panvk_queue_refresh_live_bos(queue);
-
    for (uint32_t j = 0; j < submit->command_buffer_count; ++j) {
       struct panvk_cmd_buffer *cmdbuf =
          container_of(submit->command_buffers[j], struct panvk_cmd_buffer, vk);
@@ -748,8 +749,23 @@ panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue, struct vk_queue_subm
          assert(bo_idx == nr_bos);
 
          /* LOCAL (Valkyrie, RP4-54): each once, and every BO of the device
-          * on the submit's last batch, see panvk_queue_add_submit_bo(). */
-         if (batch == live_batch || batch->issued) {
+          * on the submit's last batch and on re-issued batches, see
+          * panvk_queue_add_submit_bo(). The lock is held until the batch is
+          * submitted. A re-issued batch first waits for the GPU
+          * (panvk_queue_submit_batch): do that wait here, without the lock,
+          * so other threads can allocate and free meanwhile; nothing else
+          * submits to queue->sync in between, so the wait there returns at
+          * once. */
+         const bool list_live = batch == live_batch || batch->issued;
+         if (list_live) {
+            if (batch->issued &&
+                pan_kmod_sync_wait(dev->kmod.dev, &queue->sync, 1, INT64_MAX,
+                                   DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL))
+               return vk_queue_set_lost(&queue->vk,
+                                        "syncobj wait failed: %m");
+
+            simple_mtx_lock(&dev->live_bos.lock);
+            panvk_queue_refresh_live_bos_locked(queue);
             util_dynarray_foreach(&queue->live_bos, uint32_t, handle)
                panvk_queue_add_submit_bo(queue, *handle);
          }
@@ -774,6 +790,8 @@ panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue, struct vk_queue_subm
             panvk_queue_submit_batch(queue, cmdbuf, batch, submit_bos,
                                      nr_submit_bos, in_fences, nr_in_fences,
                                      &flush);
+         if (list_live)
+            simple_mtx_unlock(&dev->live_bos.lock);
          panvk_queue_reset_submit_bos(queue);
          if (result != VK_SUCCESS)
             return result;
