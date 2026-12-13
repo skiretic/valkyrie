@@ -2067,6 +2067,14 @@ panvk_compile_shader(struct panvk_device *dev,
 
          struct pan_varying_layout varying_layout;
          if (variant - shader->variants == PANVK_GS_VARIANT_RAST) {
+#if PAN_ARCH == 9
+            /* LOCAL (Valkyrie): the rasterization shader is an IDVS vertex
+             * shader re-running the GS, and keeps the GS side effects: the
+             * vertex IDs IDVS shades past the draw (groups of 4) must not
+             * run them, nor read input primitives past the end. It has no
+             * vertex attributes, hence "robust". */
+            NIR_PASS(_, nir, panvk_lower_vs_vertex_guard, true);
+#endif
             pan_varying_collect_formats(&varying_layout, nir, PAN_ARCH, false);
             pan_build_varying_layout_compact(&varying_layout, nir, PAN_ARCH);
             variant_inputs.varying_layout = &varying_layout;
