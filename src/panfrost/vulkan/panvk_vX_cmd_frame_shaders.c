@@ -365,6 +365,13 @@ fill_textures(struct panvk_cmd_buffer *cmdbuf,
       }
 
       struct pan_image_view pview = *iview;
+      /* LOCAL (Valkyrie): the preload shader fetches a 2D array texel with
+       * the layer as array index (pan_fb_nir.c treats cube as 2D array). A
+       * cube descriptor would read that index as a cube index (layer * 6
+       * faces), so loading layer > 0 of a cube attachment read the wrong
+       * face (dEQP-VK.geometry.layered.cube*.readback). */
+      if (pview.dim == MALI_TEXTURE_DIMENSION_CUBE)
+         pview.dim = MALI_TEXTURE_DIMENSION_2D;
       if (loc == FRAG_RESULT_DEPTH)
          pview.format = util_format_get_depth_only(pview.format);
       else if (loc == FRAG_RESULT_STENCIL)
