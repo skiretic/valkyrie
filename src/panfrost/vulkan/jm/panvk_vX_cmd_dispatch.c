@@ -45,14 +45,20 @@ panvk_per_arch(cmd_dispatch_prepare_tls)(
    panvk_per_arch(cmd_alloc_tls_desc)(cmdbuf, false);
 
    batch->tlsinfo.tls.size = MAX2(cs->info.tls_size, batch->tlsinfo.tls.size);
-   batch->tlsinfo.wls.size = cs->info.wls_size;
-
-   if (batch->tlsinfo.wls.size) {
+   /* LOCAL (Valkyrie): a draw batch holds several precomp jobs (index range,
+    * draw helpers, GS setup, unroll_restart): keep the largest workgroup
+    * memory of the batch, a later job without shared memory must not drop
+    * it (unroll_restart lost its ballot scratch). */
+   if (cs->info.wls_size) {
       unsigned core_id_range =
          pan_query_core_id_range(&phys_dev->kmod.dev->props);
-
-      batch->tlsinfo.wls.instances = pan_calc_wls_instances(
+      unsigned instances = pan_calc_wls_instances(
          &cs->cs.local_size, &phys_dev->kmod.dev->props, indirect ? NULL : dim);
+
+      batch->tlsinfo.wls.size = MAX2(batch->tlsinfo.wls.size,
+                                     cs->info.wls_size);
+      batch->tlsinfo.wls.instances = MAX2(batch->tlsinfo.wls.instances,
+                                          instances);
       batch->wls_total_size = pan_calc_total_wls_size(
          batch->tlsinfo.wls.size, batch->tlsinfo.wls.instances, core_id_range);
    }
