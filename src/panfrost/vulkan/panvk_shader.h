@@ -189,13 +189,17 @@ struct panvk_graphics_sysvals {
        * that are not in the draw (IDVS shades aligned groups of 4 IDs). A
        * vertex shader with loops ends lanes whose ID is outside these bounds,
        * see panvk_lower_vs_vertex_guard(). UINT32_MAX = no bound.
-       *  - range: lane alive if (vertex_id - range_base) <= range_max
-       *    (non-indexed direct draws; unbounded otherwise).
+       *  - range: lane alive if range_min <= vertex_id <= range_max.
+       *    Exact for non-indexed draws (direct: set here; indirect: the draw
+       *    helper writes it). Indexed draws whose vertex shader writes
+       *    memory get the min/max of the draw's indices from a compute job
+       *    (panlib_draw_index_range_helper); other indexed draws are
+       *    unbounded (0, UINT32_MAX).
        *  - attrib_max: lane alive if vertex_id <= attrib_max, the last vertex
        *    whose per-vertex attribute fetches are all in bounds (only in
        *    shaders without vertex-input robustness).
        */
-      uint32_t vertex_range_base;
+      uint32_t vertex_range_min;
       uint32_t vertex_range_max;
       uint32_t vertex_attrib_max;
 #endif
@@ -483,6 +487,18 @@ struct panvk_shader_variant {
    const char *nir_str;
    const char *asm_str;
 };
+
+#if PAN_ARCH == 9
+/* LOCAL (Valkyrie): does an indexed draw of this hardware vertex shader need
+ * the min/max of its indices on the GPU (vs.vertex_range_min/max)? Only for
+ * shaders that write memory and carry the vertex guard. */
+static inline bool
+panvk_vs_needs_index_range(const struct panvk_shader_variant *vs)
+{
+   return vs->info.writes_global &&
+          shader_uses_sysval(vs, graphics, vs.vertex_range_min);
+}
+#endif
 
 enum panvk_vs_variant {
    /* Hardware vertex shader, when next stage is fragment */

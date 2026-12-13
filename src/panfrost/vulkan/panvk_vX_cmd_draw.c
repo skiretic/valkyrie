@@ -921,15 +921,26 @@ panvk_per_arch(cmd_prepare_draw_sysvals)(struct panvk_cmd_buffer *cmdbuf,
          cmdbuf->state.gfx.vs.shader
             ? panvk_hw_vs_variant(cmdbuf->state.gfx.vs.shader)
             : NULL;
-      /* Only non-indexed direct draws know their exact vertex range here. */
-      const bool exact = !info->index.index_size &&
-                         !info->indirect.buffer_dev_addr &&
-                         info->vertex.count != 0;
+      /* Non-indexed direct draws know their exact vertex range here; the
+       * indirect helper writes it for non-indexed indirect draws. Indexed
+       * draws of a vertex shader that writes memory start from an empty
+       * range that the index range helper widens on the GPU
+       * (panvk_draw_vs_needs_index_range()); others are unbounded. */
+      uint32_t range_min = 0, range_max = UINT32_MAX;
+      if (!info->index.index_size && !info->indirect.buffer_dev_addr &&
+          info->vertex.count != 0 &&
+          (uint64_t)(uint32_t)info->vertex.base + info->vertex.count - 1 <=
+             UINT32_MAX) {
+         range_min = (uint32_t)info->vertex.base;
+         range_max = range_min + info->vertex.count - 1;
+      } else if (info->index.index_size && hw_vs &&
+                 panvk_vs_needs_index_range(hw_vs)) {
+         range_min = UINT32_MAX;
+         range_max = 0;
+      }
 
-      set_gfx_sysval(cmdbuf, dirty_sysvals, vs.vertex_range_base,
-                     exact ? (uint32_t)info->vertex.base : 0);
-      set_gfx_sysval(cmdbuf, dirty_sysvals, vs.vertex_range_max,
-                     exact ? info->vertex.count - 1 : UINT32_MAX);
+      set_gfx_sysval(cmdbuf, dirty_sysvals, vs.vertex_range_min, range_min);
+      set_gfx_sysval(cmdbuf, dirty_sysvals, vs.vertex_range_max, range_max);
       if (hw_vs && shader_uses_sysval(hw_vs, graphics, vs.vertex_attrib_max)) {
          set_gfx_sysval(cmdbuf, dirty_sysvals, vs.vertex_attrib_max,
                         vs_vertex_attrib_max(cmdbuf, hw_vs));

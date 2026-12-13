@@ -2296,6 +2296,56 @@ prepare_draw_layer(struct panvk_cmd_buffer *cmdbuf,
    return VK_SUCCESS;
 }
 
+#if PAN_ARCH == 9
+static uint64_t
+hw_vs_sysval_addr(const struct panvk_cmd_buffer *cmdbuf,
+                  const struct panvk_shader_variant *vs, uint32_t offset)
+{
+   return cmdbuf->state.gfx.hw_vs.push_uniforms +
+          shader_remapped_sysval_offset(vs, offset);
+}
+
+/* LOCAL (Valkyrie, vertexPipelineStoresAndAtomics on v9): for an indexed draw
+ * of a vertex shader that writes memory, queue a compute job that widens
+ * vs.vertex_range_min/max in the current push uniforms (the CPU wrote the
+ * empty range) to the vertex IDs the draw uses. cmd_addr points to the
+ * draw's VkDrawIndexedIndirectCommand, indices to the index buffer that
+ * cmd->firstIndex is relative to, index_count_max bounds cmd->indexCount.
+ * Returns the job index to depend on, or dep if no job was needed. */
+static unsigned
+panvk_draw_add_index_range_job(struct panvk_cmd_buffer *cmdbuf,
+                               const struct panvk_shader_variant *vs,
+                               const struct panvk_draw_data *draw,
+                               uint64_t cmd_addr, uint64_t indices,
+                               uint32_t index_count_max, unsigned dep)
+{
+   if (!draw->info.index.index_size || !panvk_vs_needs_index_range(vs) ||
+       !index_count_max)
+      return dep;
+
+   const uint32_t wg_count = DIV_ROUND_UP(index_count_max, 64 * 1024);
+   assert(wg_count <= 65536);
+
+   const struct panlib_draw_index_range_helper_args args = {
+      .cmd = cmd_addr,
+      .indices = indices,
+      .vertex_range_min_sysval = hw_vs_sysval_addr(
+         cmdbuf, vs, sysval_offset(graphics, vs.vertex_range_min)),
+      .vertex_range_max_sysval = hw_vs_sysval_addr(
+         cmdbuf, vs, sysval_offset(graphics, vs.vertex_range_max)),
+   };
+
+   struct panvk_precomp_ctx precomp_ctx = panvk_per_arch(precomp_cs)(cmdbuf);
+   panlib_draw_index_range_helper_struct(
+      &precomp_ctx, panlib_1d_with_jm_deps(wg_count, dep, 0),
+      PANLIB_BARRIER_NONE, args,
+      util_logbase2(draw->info.index.index_size),
+      draw->info.index.restart_enable);
+
+   return cmdbuf->cur_batch->vtc_jc.job_index;
+}
+#endif
+
 static void
 panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
 {
@@ -2324,6 +2374,30 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
    if (cmdbuf->state.gfx.vi.base_instance != draw->info.instance.base) {
       cmdbuf->state.gfx.vi.base_instance = draw->info.instance.base;
       gfx_state_set_dirty(cmdbuf, BASE_INSTANCE);
+   }
+
+   /* The index range job writes this draw's push uniforms: give it its own
+    * copy (see panvk_draw_add_index_range_job()). */
+   const bool index_range = draw->info.index.index_size &&
+                            panvk_vs_needs_index_range(vs);
+   uint64_t index_range_cmd = 0;
+   if (index_range) {
+      gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
+
+      struct pan_ptr cmd_mem = panvk_cmd_alloc_dev_mem(
+         cmdbuf, desc, sizeof(VkDrawIndexedIndirectCommand), 8);
+      if (!cmd_mem.gpu)
+         return;
+
+      *(VkDrawIndexedIndirectCommand *)cmd_mem.cpu =
+         (VkDrawIndexedIndirectCommand){
+            .indexCount = draw->info.vertex.count,
+            .instanceCount = draw->info.instance.count,
+            .firstIndex = 0,
+            .vertexOffset = draw->info.vertex.base,
+            .firstInstance = draw->info.instance.base,
+         };
+      index_range_cmd = cmd_mem.gpu;
    }
 #endif
 
@@ -2368,8 +2442,16 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
 
       if (vs->info.vs.idvs) {
 #if PAN_ARCH == 9
+         unsigned range_job = 0;
+         if (index_range) {
+            range_job = panvk_draw_add_index_range_job(
+               cmdbuf, vs, draw, index_range_cmd,
+               draw->info.index.buffer_dev_addr + draw->info.index.offset,
+               draw->info.vertex.count, 0);
+         }
          pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_MALLOC_VERTEX, false,
-                        false, 0, copy_desc_job_id, &draw->jobs.idvs, false);
+                        false, range_job, copy_desc_job_id, &draw->jobs.idvs,
+                        false);
 #else
          pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_INDEXED_VERTEX, false,
                         false, 0, copy_desc_job_id, &draw->jobs.idvs, false);
@@ -2487,8 +2569,27 @@ panvk_cmd_draw_indirect(struct panvk_cmd_buffer *cmdbuf,
 
       enum panlib_barrier indirect_barrier =
          PANLIB_BARRIER_JM_SUPPRESS_PREFETCH;
+
+      /* LOCAL (Valkyrie): vertex guard range, see
+       * panvk_draw_add_index_range_job(). */
+      unsigned range_job = panvk_draw_add_index_range_job(
+         cmdbuf, vs, draw, draw->info.indirect.buffer_dev_addr,
+         draw->info.index.buffer_dev_addr,
+         draw->info.index.index_size
+            ? draw->info.index.buffer_size / draw->info.index.index_size
+            : 0,
+         0);
+      uint64_t range_min_sysval = 0x8ull << 60;
+      uint64_t range_max_sysval = 0x8ull << 60;
+      if (shader_uses_sysval(vs, graphics, vs.vertex_range_min)) {
+         range_min_sysval = hw_vs_sysval_addr(
+            cmdbuf, vs, sysval_offset(graphics, vs.vertex_range_min));
+         range_max_sysval = hw_vs_sysval_addr(
+            cmdbuf, vs, sysval_offset(graphics, vs.vertex_range_max));
+      }
+
       struct panlib_precomp_grid indirect_grid =
-         panlib_1d_with_jm_deps(1, 0, 0);
+         panlib_1d_with_jm_deps(1, range_job, 0);
 
       if (draw->info.index.index_size) {
          const struct panlib_draw_indexed_indirect_helper_args args = {
@@ -2512,6 +2613,8 @@ panvk_cmd_draw_indirect(struct panvk_cmd_buffer *cmdbuf,
             .first_instance_sysval = first_instance_sysval,
             .attribs = attribs_dev_addr,
             .attrib_infos = attrib_infos_dev_addr,
+            .vertex_range_min_sysval = range_min_sysval,
+            .vertex_range_max_sysval = range_max_sysval,
             .attribs_mask = attribs_mask,
          };
          panlib_draw_indirect_helper_struct(&precomp_ctx, indirect_grid,
@@ -2520,8 +2623,12 @@ panvk_cmd_draw_indirect(struct panvk_cmd_buffer *cmdbuf,
 
       uint32_t helper_job = batch->vtc_jc.job_index;
 
+      /* LOCAL (Valkyrie): depend on the helper through dependency 1;
+       * pan_jc_add_job() replaces dependency 2 of tiling jobs with the
+       * previous tiling job, which would drop the wait on the helper that
+       * patches this job and writes its sysvals. */
       pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_MALLOC_VERTEX, false,
-                     false, 0, helper_job, &draw->jobs.idvs, false);
+                     false, helper_job, helper_job, &draw->jobs.idvs, false);
    }
 
    /*

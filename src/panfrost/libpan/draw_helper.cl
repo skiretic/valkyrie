@@ -145,6 +145,8 @@ panlib_draw_indirect_helper(
    global uint32_t *first_instance_sysval,
    global struct mali_attribute_packed *attribs,
    global struct libpan_draw_helper_attrib_info *attrib_infos,
+   global uint32_t *vertex_range_min_sysval,
+   global uint32_t *vertex_range_max_sysval,
    uint32_t attribs_mask)
 {
    panlib_patch_malloc_vertex_job(idvs_job, cmd->vertexCount, cmd->firstVertex,
@@ -154,6 +156,14 @@ panlib_draw_indirect_helper(
 
    *first_vertex_sysval = cmd->firstVertex;
    *first_instance_sysval = cmd->firstInstance;
+
+   /* LOCAL (Valkyrie): exact vertex ID range for the vertex guard
+    * (panvk_lower_vs_vertex_guard); unbounded if it wraps. */
+   const uint32_t first = cmd->firstVertex, count = cmd->vertexCount;
+   const uint32_t last = first + count - 1;
+   const bool exact = count != 0 && last >= first;
+   *vertex_range_min_sysval = exact ? first : 0;
+   *vertex_range_max_sysval = exact ? last : 0xffffffffu;
 }
 
 KERNEL(1)
@@ -176,6 +186,67 @@ panlib_draw_indexed_indirect_helper(
 
    *first_vertex_sysval = cmd->vertexOffset;
    *first_instance_sysval = cmd->firstInstance;
+}
+
+/* LOCAL (Valkyrie, vertexPipelineStoresAndAtomics on v9): widen the vertex
+ * guard range of an indexed draw (vs.vertex_range_min/max, set to the empty
+ * range UINT32_MAX/0 on the CPU) to the min/max vertex ID the draw uses, so
+ * the side effects of a vertex shader that writes memory do not run for the
+ * vertex IDs IDVS shades past the draw (groups of 4). cmd is the draw's
+ * VkDrawIndexedIndirectCommand (a CPU-written one for direct draws), indices
+ * the start of the bound index buffer, index_count_max the number of indices
+ * it holds (bounds the grid for indirect draws). Vertex IDs are index +
+ * vertexOffset modulo 2^32, as the vertex shader sees them. */
+KERNEL(64)
+panlib_draw_index_range_helper(global VkDrawIndexedIndirectCommand *cmd,
+                               uint64_t indices,
+                               global atomic_uint *vertex_range_min_sysval,
+                               global atomic_uint *vertex_range_max_sysval,
+                               uint32_t index_bytes_log2__3,
+                               uint8_t primitive_restart__2)
+{
+   /* Max count of values to process per thread */
+   const uint32_t max_count_per_thread = 1024;
+
+   const uint32_t index_bit_size = (1 << index_bytes_log2__3) * 8;
+   const uint32_t start = cmd->firstIndex;
+   const uint32_t index_count = cmd->indexCount;
+   const uint32_t vertex_offset = (uint32_t)cmd->vertexOffset;
+
+   uint32_t base_idx = cl_global_id.x * max_count_per_thread;
+   if (base_idx >= index_count)
+      return;
+
+   uint32_t count = MIN2(max_count_per_thread, index_count - base_idx);
+   uint32_t local_min = 0xffffffffu;
+   uint32_t local_max = 0;
+
+   switch (index_bit_size) {
+#define RANGE_SEARCH_CASE(sz)                                                  \
+   case sz: {                                                                  \
+      global uint##sz##_t *idx = (global uint##sz##_t *)(uintptr_t)indices;              \
+      for (uint32_t i = 0; i < count; i++) {                                   \
+         uint32_t val = (uint32_t)idx[start + base_idx + i];                   \
+         if (primitive_restart__2 && val == UINT##sz##_MAX)                    \
+            continue;                                                          \
+         val += vertex_offset;                                                 \
+         local_min = min(local_min, val);                                      \
+         local_max = max(local_max, val);                                      \
+      }                                                                        \
+      break;                                                                   \
+   }
+      RANGE_SEARCH_CASE(32)
+      RANGE_SEARCH_CASE(16)
+      RANGE_SEARCH_CASE(8)
+#undef RANGE_SEARCH_CASE
+   default:
+      assert(0 && "Invalid index size");
+   }
+
+   if (local_min <= local_max) {
+      atomic_fetch_min(vertex_range_min_sysval, local_min);
+      atomic_fetch_max(vertex_range_max_sysval, local_max);
+   }
 }
 
 #elif PAN_ARCH < 9

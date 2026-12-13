@@ -1111,45 +1111,80 @@ bi_should_idvs(nir_shader *nir, const struct pan_compile_inputs *inputs)
  *       the atomic operation and the varying store.
  */
 
+/* LOCAL (Valkyrie, vertexPipelineStoresAndAtomics on v9): every memory write
+ * of an IDVS vertex shader, not only atomics, runs in one IDVS stage. The
+ * position stage runs for every vertex the draw references; the varying stage
+ * runs only for vertices of primitives that survive culling (and not at all
+ * without a fragment shader), so a write left in both stages runs twice and a
+ * write left in the varying stage only can be lost. Plain stores and image
+ * stores always go to the position stage. Atomics too, except when their
+ * result only feeds varyings (the GLES atomic_counter case above), where
+ * upstream's choice is kept. An atomic whose result feeds both kinds of
+ * outputs runs in the position stage only and its result is undefined in the
+ * varying stage (no double count, which is what the memory side sees).
+ */
+static bool
+bifrost_vs_intrinsic_writes_memory(nir_intrinsic_op op)
+{
+   switch (op) {
+   case nir_intrinsic_store_ssbo:
+   case nir_intrinsic_store_global:
+   case nir_intrinsic_image_store:
+   case nir_intrinsic_bindless_image_store:
+   case nir_intrinsic_image_deref_store:
+   case nir_intrinsic_ssbo_atomic:
+   case nir_intrinsic_ssbo_atomic_swap:
+   case nir_intrinsic_global_atomic:
+   case nir_intrinsic_global_atomic_swap:
+   case nir_intrinsic_image_atomic:
+   case nir_intrinsic_image_atomic_swap:
+   case nir_intrinsic_bindless_image_atomic:
+   case nir_intrinsic_bindless_image_atomic_swap:
+   case nir_intrinsic_image_deref_atomic:
+   case nir_intrinsic_image_deref_atomic_swap:
+      return true;
+   default:
+      return false;
+   }
+}
+
 static bool
 bifrost_nir_lower_vs_atomics_impl(nir_builder *b, nir_intrinsic_instr *intr,
                                   UNUSED void *data)
 {
-   if (intr->intrinsic != nir_intrinsic_global_atomic &&
-       intr->intrinsic != nir_intrinsic_ssbo_atomic)
+   if (!bifrost_vs_intrinsic_writes_memory(intr->intrinsic))
       return false;
 
+   const bool has_dest = nir_intrinsic_infos[intr->intrinsic].has_dest;
    unsigned output_mask = 0;
-   nir_foreach_use(use, &intr->def) {
-      nir_instr *parent = nir_src_use_instr(use);
-      if (parent->type != nir_instr_type_intrinsic)
-         continue;
 
-      nir_intrinsic_instr *parent_intr = nir_instr_as_intrinsic(parent);
-      if (parent_intr->intrinsic != nir_intrinsic_store_output &&
-          parent_intr->intrinsic != nir_intrinsic_store_per_view_output)
-         continue;
+   if (has_dest) {
+      nir_foreach_use(use, &intr->def) {
+         nir_instr *parent = nir_src_use_instr(use);
+         if (parent->type != nir_instr_type_intrinsic)
+            continue;
 
-      nir_io_semantics sem = nir_intrinsic_io_semantics(parent_intr);
-      output_mask |= BITFIELD_BIT(va_shader_output_from_loc(sem.location));
+         nir_intrinsic_instr *parent_intr = nir_instr_as_intrinsic(parent);
+         if (parent_intr->intrinsic != nir_intrinsic_store_output &&
+             parent_intr->intrinsic != nir_intrinsic_store_per_view_output)
+            continue;
+
+         nir_io_semantics sem = nir_intrinsic_io_semantics(parent_intr);
+         output_mask |= BITFIELD_BIT(va_shader_output_from_loc(sem.location));
+      }
    }
 
-   /* In case they are not written to any outputs, we default to only output in
-    * the position stage */
-   if (output_mask == 0)
-      output_mask |= VA_SHADER_OUTPUT_POSITION_BIT;
+   /* Only an atomic whose result goes to varyings and nowhere else in the
+    * position/attribute outputs stays in the varying stage; everything else
+    * runs in the position stage. */
+   if (!(output_mask & VA_SHADER_OUTPUT_VARY_BIT) ||
+       (output_mask &
+        (VA_SHADER_OUTPUT_POSITION_BIT | VA_SHADER_OUTPUT_ATTRIB_BIT)))
+      output_mask = VA_SHADER_OUTPUT_POSITION_BIT;
+   else
+      output_mask = VA_SHADER_OUTPUT_VARY_BIT;
 
-   /* In case they are not written to both IDVS stages, we just do not try
-    * lowering it */
-   if (((output_mask & VA_SHADER_OUTPUT_VARY_BIT) &&
-        (output_mask & (VA_SHADER_OUTPUT_POSITION_BIT |
-                        VA_SHADER_OUTPUT_ATTRIB_BIT))))
-      return false;
-
-   /* In case we know we have only outputs to a certain type, we can make the
-    * atomic exclusive to this */
    b->cursor = nir_before_instr(&intr->instr);
-   nir_def *res = nir_undef(b, intr->def.num_components, intr->def.bit_size);
 
    nir_def *shader_output = nir_load_shader_output_pan(b);
    nir_push_if(b, nir_i2b(b, nir_iand_imm(b, shader_output, output_mask)));
@@ -1158,8 +1193,14 @@ bifrost_nir_lower_vs_atomics_impl(nir_builder *b, nir_intrinsic_instr *intr,
    nir_builder_instr_insert(b, new_instr);
    nir_pop_if(b, NULL);
 
-   res = nir_if_phi(b, &new_intr->def, res);
-   nir_def_replace(&intr->def, res);
+   if (has_dest) {
+      nir_def *res =
+         nir_undef(b, intr->def.num_components, intr->def.bit_size);
+      res = nir_if_phi(b, &new_intr->def, res);
+      nir_def_replace(&intr->def, res);
+   } else {
+      nir_instr_remove(&intr->instr);
+   }
 
    return true;
 }

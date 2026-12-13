@@ -733,6 +733,12 @@ panvk_nir_has_loop(nir_function_impl *impl)
  * cost for the common case). The attribute bound is only used without
  * vertex-input robustness: with it, a real vertex may fetch out of bounds and
  * must still run.
+ *
+ * The same guard keeps the side effects of vertex shaders that write memory
+ * (vertexPipelineStoresAndAtomics, exposed on v9 by Valkyrie) to the vertices
+ * of the draw: exact for non-indexed draws, [min index, max index] for indexed
+ * ones (a GPU pass computes it, see vertex_range_min). An index the draw skips
+ * inside that range can still run if it shares a group of 4 with one it uses.
  */
 static bool
 panvk_lower_vs_vertex_guard(nir_shader *nir, bool robust_vertex_inputs)
@@ -747,9 +753,9 @@ panvk_lower_vs_vertex_guard(nir_shader *nir, bool robust_vertex_inputs)
 
    nir_builder b = nir_builder_at(nir_after_impl(impl));
    nir_def *vid = nir_load_vertex_id(&b);
-   nir_def *base = load_sysval(&b, graphics, 32, vs.vertex_range_base);
+   nir_def *min = load_sysval(&b, graphics, 32, vs.vertex_range_min);
    nir_def *max = load_sysval(&b, graphics, 32, vs.vertex_range_max);
-   nir_def *alive = nir_uge(&b, max, nir_isub(&b, vid, base));
+   nir_def *alive = nir_iand(&b, nir_uge(&b, vid, min), nir_uge(&b, max, vid));
 
    if (!robust_vertex_inputs) {
       nir_def *attrib_max = load_sysval(&b, graphics, 32, vs.vertex_attrib_max);
