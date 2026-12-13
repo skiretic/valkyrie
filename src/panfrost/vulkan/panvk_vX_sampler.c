@@ -12,6 +12,17 @@
 #include "pan_afbc.h"
 #include "pan_encoder.h"
 #include "pan_format.h"
+#include "util/u_debug.h"
+#include <stdlib.h>
+#include <string.h>
+
+/* TEMP (gloss bisect): VALKYRIE_SAMP=noaniso,nobias,trilin,nominmax */
+static bool
+vlk_samp_dbg(const char *k)
+{
+   const char *e = getenv("VALKYRIE_SAMP");
+   return e && strstr(e, k);
+}
 
 #include "vk_format.h"
 #include "vk_log.h"
@@ -108,12 +119,13 @@ panvk_sampler_fill_desc(const struct VkSamplerCreateInfo *info,
                         VkSamplerReductionMode reduction_mode,
                         VkSamplerCreateFlags flags)
 {
-   bool use_aniso = info->anisotropyEnable && info->maxAnisotropy > 1;
+   bool use_aniso = info->anisotropyEnable && info->maxAnisotropy > 1 &&
+                    !vlk_samp_dbg("noaniso");
    pan_pack(desc, SAMPLER, cfg) {
       cfg.magnify_nearest = mag_filter == VK_FILTER_NEAREST;
       cfg.minify_nearest = min_filter == VK_FILTER_NEAREST;
       cfg.mipmap_mode =
-         panvk_translate_sampler_mipmap_mode(info->mipmapMode, use_aniso);
+         panvk_translate_sampler_mipmap_mode(info->mipmapMode, use_aniso && !vlk_samp_dbg("trilin"));
       cfg.normalized_coordinates = !info->unnormalizedCoordinates;
       cfg.clamp_integer_array_indices = false;
 
@@ -135,7 +147,7 @@ panvk_sampler_fill_desc(const struct VkSamplerCreateInfo *info,
           mag_filter == VK_FILTER_NEAREST)
          cfg.round_to_nearest_even = false;
 
-      cfg.lod_bias = info->mipLodBias;
+      cfg.lod_bias = vlk_samp_dbg("nobias") ? 0 : info->mipLodBias;
       cfg.minimum_lod = info->minLod;
       cfg.maximum_lod = info->maxLod;
       cfg.wrap_mode_s =
