@@ -604,6 +604,7 @@ panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue, struct vk_queue_subm
          unsigned nr_bos = panvk_pool_num_bos(&cmdbuf->desc_pool) +
                            panvk_pool_num_bos(&cmdbuf->varying_pool) +
                            panvk_pool_num_bos(&cmdbuf->tls_pool) +
+                           util_bitcount(cmdbuf->shared_tls_mask) +
                            batch->fb.bo_count + (batch->blit.src ? 1 : 0) +
                            (batch->blit.dst ? 1 : 0) +
                            (batch->tiler_heap ? 1 : 0) + 1;
@@ -618,6 +619,9 @@ panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue, struct vk_queue_subm
 
          panvk_pool_get_bo_handles(&cmdbuf->tls_pool, &bos[bo_idx]);
          bo_idx += panvk_pool_num_bos(&cmdbuf->tls_pool);
+
+         u_foreach_bit(c, cmdbuf->shared_tls_mask)
+            bos[bo_idx++] = pan_kmod_bo_handle(dev->shared_tls.bos[c]->bo);
 
          for (unsigned i = 0; i < batch->fb.bo_count; i++)
             bos[bo_idx++] = pan_kmod_bo_handle(batch->fb.bos[i]);

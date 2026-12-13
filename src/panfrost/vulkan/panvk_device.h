@@ -124,6 +124,28 @@ struct panvk_device {
 
    struct panvk_device_draw_context* draw_ctx;
 
+   /* LOCAL (Valkyrie, RP4-78 MK8): JM thread-local storage (shader stack)
+    * shared by every batch of the device, one BO per stack size class
+    * (bos[shift] holds 16 << shift bytes per thread for every TLS instance
+    * of every core), created on first use, freed with the device.
+    *
+    * The stack address of a thread is base + its TLS instance index (core
+    * id, per-core instance) times the per-thread size. A core gives an
+    * instance to one thread at a time, so jobs that run at the same time
+    * and use the same base with the same per-thread size never touch the
+    * same bytes. That is what lets upstream CSF use one TLS buffer for all
+    * jobs of a command buffer, which run concurrently on its subqueues; a
+    * class BO is only ever used with its own size, so it holds for
+    * batches of any command buffer and any overlap the submit path allows.
+    * Before this every batch got its own BO from the command pool, kept
+    * for reuse but never freed: Cemu (MK8) piled up ~1000 of them, 5.6 GB.
+    * See jm/panvk_vX_cmd_buffer.c:cmd_get_shared_tls(). */
+#define PANVK_SHARED_TLS_CLASSES 16
+   struct {
+      simple_mtx_t lock;
+      struct panvk_priv_bo *bos[PANVK_SHARED_TLS_CLASSES];
+   } shared_tls;
+
    struct {
       bool initialized;
       /* Only used on CSF, to synchronize initialization between multiple

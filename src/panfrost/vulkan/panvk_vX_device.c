@@ -497,6 +497,8 @@ panvk_per_arch(create_device)(struct panvk_physical_device *physical_device,
    if (!device)
       return panvk_error(physical_device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
+   simple_mtx_init(&device->shared_tls.lock, mtx_plain);
+
    struct vk_device_dispatch_table dispatch_table;
 
 
@@ -850,6 +852,9 @@ panvk_per_arch(destroy_device)(struct panvk_device *device,
    for (uint32_t i = 0; i < ARRAY_SIZE(device->tiler_heap_alt); i++)
       panvk_priv_bo_unref(device->tiler_heap_alt[i]);
    panvk_priv_bo_unref(device->sample_positions);
+   for (uint32_t i = 0; i < ARRAY_SIZE(device->shared_tls.bos); i++)
+      panvk_priv_bo_unref(device->shared_tls.bos[i]);
+   simple_mtx_destroy(&device->shared_tls.lock);
    panvk_device_cleanup_mempools(device);
    vk_free(&device->vk.alloc, device->dump_region_size);
    pan_kmod_vm_destroy(device->kmod.vm);
