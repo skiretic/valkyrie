@@ -1029,12 +1029,17 @@ panvk_per_arch(QueueSubmit2)(VkQueue _queue, uint32_t submitCount,
                /* Read before the syncobj, see panvk_per_arch(SetEvent). */
                uint64_t next_set = p_atomic_read(&event->host_sets) + 1;
 
-               /* 0 when the syncobj has a fence, -ETIME when not. */
-               if (!pan_kmod_sync_wait(dev->kmod.dev, &event->syncobj, 1, 0,
-                                       DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT |
-                                          DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE,
-                                       NULL))
+               /* Exporting a sync file works when the syncobj has a fence,
+                * signaled or not, and fails (EINVAL) when it has none. A
+                * zero-timeout DRM_IOCTL_SYNCOBJ_WAIT can't tell: it refuses
+                * WAIT_AVAILABLE (timeline waits only) and times out on a
+                * pending fence too. */
+               int fd = -1;
+               if (!pan_kmod_sync_export_file(dev->kmod.dev, event->syncobj,
+                                              &fd)) {
+                  close(fd);
                   continue;
+               }
 
                VkSemaphoreSubmitInfo wait = {
                   .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
