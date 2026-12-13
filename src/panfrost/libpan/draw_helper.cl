@@ -80,6 +80,25 @@ panlib_patch_malloc_vertex_job(global uint8_t *idvs_job,
                                uint32_t instance_offset,
                                uint32_t instance_count, uint64_t indices)
 {
+   /* LOCAL (Valkyrie): like the v7 helper (panlib_patch_draw), nothing to
+    * draw makes it a NULL job. The type is set either way: the job is reset
+    * from its template only when the batch is issued again. */
+   global struct mali_job_header_packed *header =
+      (global struct mali_job_header_packed *)(idvs_job +
+                                               pan_section_offset(
+                                                  MALLOC_VERTEX_JOB, HEADER));
+   const bool is_null_job = index_count == 0 || instance_count == 0;
+
+   pan_unpack(header, JOB_HEADER, unpacked_header);
+   pan_pack(header, JOB_HEADER, cfg) {
+      memcpy(&cfg, &unpacked_header, sizeof(cfg));
+      cfg.type =
+         is_null_job ? MALI_JOB_TYPE_NULL : MALI_JOB_TYPE_MALLOC_VERTEX;
+   }
+
+   if (is_null_job)
+      return;
+
    global struct mali_primitive_packed *primitive =
       (global struct mali_primitive_packed *)(idvs_job +
                                               pan_section_offset(
