@@ -633,6 +633,13 @@ panvk_lower_const_store_runs(nir_shader *nir)
    struct const_store_run run = {.stores = UTIL_DYNARRAY_INIT};
 
    nir_foreach_block(block, impl) {
+      /* A run must stay in one block: the loop replacing it goes after its
+       * last store, so stores from an earlier block would become conditional
+       * on (or repeated by) the control flow in between. */
+      if (util_dynarray_num_elements(&run.stores, nir_intrinsic_instr *))
+         util_dynarray_append(&runs, run);
+      run = (struct const_store_run){.stores = UTIL_DYNARRAY_INIT};
+
       nir_foreach_instr(instr, block) {
          if (instr->type == nir_instr_type_load_const ||
              instr->type == nir_instr_type_deref)
@@ -642,8 +649,10 @@ panvk_lower_const_store_runs(nir_shader *nir)
          nir_deref_instr *dst = NULL;
          if (instr->type == nir_instr_type_intrinsic) {
             store = nir_instr_as_intrinsic(instr);
+            /* Booleans (1-bit) have no byte size in constant data. */
             if (store->intrinsic == nir_intrinsic_store_deref &&
                 store->num_components == 1 &&
+                store->src[1].ssa->bit_size >= 8 &&
                 nir_src_is_const(store->src[1]))
                dst = nir_src_as_deref(store->src[0]);
          }
