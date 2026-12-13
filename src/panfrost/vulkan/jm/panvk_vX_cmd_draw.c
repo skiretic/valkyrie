@@ -2669,6 +2669,37 @@ panvk_draw_add_index_range_job(struct panvk_cmd_buffer *cmdbuf,
 #if PAN_ARCH == 9
 static void jm_draw_gs_indirect(struct panvk_cmd_buffer *cmdbuf,
                                 struct panvk_draw_data *draw);
+
+/* Whether a direct indexed draw needs the vertex guard index range job
+ * (panvk_draw_add_index_range_job()); if so, *cmd is the CPU-written
+ * VkDrawIndexedIndirectCommand it reads, 0 on allocation failure. */
+static bool
+jm_index_range_cmd(struct panvk_cmd_buffer *cmdbuf,
+                   const struct panvk_shader_variant *vs,
+                   const struct panvk_draw_data *draw, uint64_t *cmd)
+{
+   *cmd = 0;
+   if (!draw->info.index.index_size || !panvk_vs_needs_index_range(vs))
+      return false;
+
+   gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
+
+   struct pan_ptr cmd_mem = panvk_cmd_alloc_dev_mem(
+      cmdbuf, desc, sizeof(VkDrawIndexedIndirectCommand), 8);
+   if (!cmd_mem.gpu)
+      return true;
+
+   *(VkDrawIndexedIndirectCommand *)cmd_mem.cpu =
+      (VkDrawIndexedIndirectCommand){
+         .indexCount = draw->info.vertex.count,
+         .instanceCount = draw->info.instance.count,
+         .firstIndex = 0,
+         .vertexOffset = draw->info.vertex.base,
+         .firstInstance = draw->info.instance.base,
+      };
+   *cmd = cmd_mem.gpu;
+   return true;
+}
 #endif
 
 static void
@@ -2706,27 +2737,14 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
    }
 
    /* The index range job writes this draw's push uniforms: give it its own
-    * copy (see panvk_draw_add_index_range_job()). */
-   const bool index_range = draw->info.index.index_size &&
-                            panvk_vs_needs_index_range(vs);
+    * copy (see panvk_draw_add_index_range_job()). With a GS, this is done
+    * for the rasterization draw, after jm_launch_gs(). */
+   bool index_range = false;
    uint64_t index_range_cmd = 0;
-   if (index_range) {
-      gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
-
-      struct pan_ptr cmd_mem = panvk_cmd_alloc_dev_mem(
-         cmdbuf, desc, sizeof(VkDrawIndexedIndirectCommand), 8);
-      if (!cmd_mem.gpu)
+   if (!gs) {
+      index_range = jm_index_range_cmd(cmdbuf, vs, draw, &index_range_cmd);
+      if (index_range && !index_range_cmd)
          return;
-
-      *(VkDrawIndexedIndirectCommand *)cmd_mem.cpu =
-         (VkDrawIndexedIndirectCommand){
-            .indexCount = draw->info.vertex.count,
-            .instanceCount = draw->info.instance.count,
-            .firstIndex = 0,
-            .vertexOffset = draw->info.vertex.base,
-            .firstInstance = draw->info.instance.base,
-         };
-      index_range_cmd = cmd_mem.gpu;
    }
 #endif
 
@@ -2766,6 +2784,10 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
          clear_dirty_after_draw(cmdbuf);
          return;
       }
+
+      index_range = jm_index_range_cmd(cmdbuf, vs, draw, &index_range_cmd);
+      if (index_range && !index_range_cmd)
+         return;
    }
 #endif
 
@@ -2803,7 +2825,7 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
             range_job = panvk_draw_add_index_range_job(
                cmdbuf, vs, draw, index_range_cmd,
                draw->info.index.buffer_dev_addr + draw->info.index.offset,
-               draw->info.vertex.count, 0);
+               draw->info.vertex.count, gs_job);
          }
          pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_MALLOC_VERTEX, false,
                         false, range_job, copy_desc_job_id, &draw->jobs.idvs,
