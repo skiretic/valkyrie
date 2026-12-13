@@ -313,7 +313,9 @@ panvk_per_arch(get_physical_device_features)(
       .fullDrawIndexUint32 = true,
       .imageCubeArray = true,
       .independentBlend = true,
-      .geometryShader = instance->drirc.misc.enable_gs_xfb,
+      /* LOCAL (Valkyrie): libpoly GS on the v9 job manager, direct draws
+       * (panvk_cmd_draw()). */
+      .geometryShader = PAN_ARCH == 9 || instance->drirc.misc.enable_gs_xfb,
       .tessellationShader = false,
       .sampleRateShading = true,
       .dualSrcBlend = true,
@@ -346,7 +348,7 @@ panvk_per_arch(get_physical_device_features)(
          instance->drirc.misc.force_enable_shader_atomics,
       .fragmentStoresAndAtomics = true,
       .shaderTessellationAndGeometryPointSize =
-        instance->drirc.misc.enable_gs_xfb,
+        PAN_ARCH == 9 || instance->drirc.misc.enable_gs_xfb,
       .shaderImageGatherExtended = true,
       .shaderStorageImageExtendedFormats = true,
       .shaderStorageImageMultisample = false,
@@ -1459,7 +1461,7 @@ panvk_per_arch(get_physical_device_properties)(
    snprintf(properties->driverInfo, VK_MAX_DRIVER_INFO_SIZE,
             "Valkyrie " VALKYRIE_VERSION ", Mesa " PACKAGE_VERSION MESA_GIT_SHA1);
 
-   if (instance->drirc.misc.enable_gs_xfb) {
+   if (PAN_ARCH == 9 || instance->drirc.misc.enable_gs_xfb) {
       properties->maxGeometryShaderInvocations = 32;
       /* These are the same as maxVertexOutputComponents. GS outputs
        * components is only limited by the HW VS limit. GS input is limited by
