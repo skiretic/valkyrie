@@ -655,6 +655,11 @@ panvk_desc_pool_allocate_set(struct panvk_descriptor_pool *pool,
    set->descs.dirty_min = SIZE_MAX;
    set->descs.dirty_max = 0;
    desc_set_write_immutable_samplers(set, variable_count);
+   /* The pool BO is mapped write-back: the sampler descriptors written above
+    * must reach memory even if the set is never updated (a set holding only
+    * immutable samplers), as vkUpdateDescriptorSets* does for its writes. */
+   if (pool->desc_bo)
+      panvk_per_arch(descriptor_set_flush)(set);
    BITSET_CLEAR(pool->free_sets, first_free_set - 1);
 
 #if PAN_ARCH < 9
