@@ -32,6 +32,7 @@
 
 #include "drm-uapi/panfrost_drm.h"
 
+#include "util/bitset.h"
 #include "util/libsync.h"
 
 /* LOCAL (Valkyrie, RP4-59): job bits of the rp4pro kernel's panfrost, not in
@@ -221,6 +222,96 @@ panvk_submit_flush_bits(struct panvk_submit_flush *fl,
    return bits;
 }
 
+/* LOCAL (Valkyrie, RP4-54): the BOs each submit lists.
+ *
+ * When a process dies, the kernel closes its GEM handles (drm_gem_release)
+ * before panfrost's postclose stops its jobs. Closing the last handle of a BO
+ * unmaps it from the GPU unless a job that is still queued or running lists it
+ * in its BO handles (the job holds a reference to the mapping). A job that is
+ * still running then reads an unmapped page and faults ("CPU page table has
+ * no entry"). The jobs read far more than the batch's own BOs: device memory
+ * (vertex and index buffers, textures, storage buffers), descriptor pools,
+ * shaders.
+ *
+ * So the last batch of each vkQueueSubmit also lists every BO of the device
+ * (panvk_device::live_bos, from a list rebuilt only when that set changes).
+ * Its last job completes after every other job of the submit (see struct
+ * panvk_submit_flush), so while any job of the submit is queued or running,
+ * that job is too and keeps all the mappings. Every job listing them all
+ * would cost ~0.35 us of kernel time per BO and submit (vkmark on the G77):
+ * with ~100 passes per frame and a few hundred BOs, milliseconds per frame.
+ * A batch that is issued again (command buffer submitted more than once)
+ * lists them as well: the CPU waits for the GPU before re-issuing each such
+ * batch (panvk_queue_submit_batch), so a vkQueueSubmit of re-used command
+ * buffers lasts as long as its GPU work, and a kill there would otherwise
+ * leave the running batch without the list; the kernel time is nothing next
+ * to that wait. What this leaves open: a kill in the middle of a
+ * vkQueueSubmit of fresh batches, between its ioctls, while earlier jobs of
+ * it run and no earlier submit's last job is left on the GPU.
+ *
+ * Listing more BOs adds no ordering: every listed BO is an implicit "write"
+ * dependency on the earlier jobs listing it, and the last job already
+ * completes after all of them. The vertex/tiler chains that overlap earlier
+ * fragment jobs (vtc_indep in panvk_queue_submit_batch) still list only their
+ * tiler heap, which is why the tiler heaps stay out of live_bos (see
+ * panvk_priv_bo_create): the heap ring relies on the next batch on a heap
+ * waiting only for the previous batch on it. Shared (imported or exported)
+ * BOs stay out too: listing them would order our jobs after other processes'
+ * use of them (the compositor's); the batches that render to or blit them
+ * list them, as before. */
+static void
+panvk_queue_add_submit_bo(struct panvk_gpu_queue *queue, uint32_t handle)
+{
+   unsigned words =
+      util_dynarray_num_elements(&queue->live_bo_mask, BITSET_WORD);
+
+   if (handle >= words * BITSET_WORDBITS) {
+      unsigned new_words = MAX2(BITSET_WORDS(handle + 1), 2 * words);
+      BITSET_WORD *w = util_dynarray_grow(&queue->live_bo_mask, BITSET_WORD,
+                                          new_words - words);
+      memset(w, 0, (new_words - words) * sizeof(*w));
+   }
+
+   BITSET_WORD *mask = queue->live_bo_mask.data;
+   if (BITSET_TEST(mask, handle))
+      return;
+
+   BITSET_SET(mask, handle);
+   util_dynarray_append(&queue->submit_bos, handle);
+}
+
+/* Empty the batch's BO list and its bitmask. */
+static void
+panvk_queue_reset_submit_bos(struct panvk_gpu_queue *queue)
+{
+   BITSET_WORD *mask = queue->live_bo_mask.data;
+
+   util_dynarray_foreach(&queue->submit_bos, uint32_t, handle)
+      BITSET_CLEAR(mask, *handle);
+   util_dynarray_clear(&queue->submit_bos);
+}
+
+static void
+panvk_queue_refresh_live_bos(struct panvk_gpu_queue *queue)
+{
+   struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
+
+   simple_mtx_lock(&dev->live_bos.lock);
+
+   if (queue->live_bos_gen != dev->live_bos.gen) {
+      util_dynarray_clear(&queue->live_bos);
+
+      util_dynarray_foreach(&dev->live_bos.bos, struct pan_kmod_bo *, bo) {
+         if (!panvk_bo_is_shared(*bo))
+            util_dynarray_append(&queue->live_bos, pan_kmod_bo_handle(*bo));
+      }
+
+      queue->live_bos_gen = dev->live_bos.gen;
+   }
+
+   simple_mtx_unlock(&dev->live_bos.lock);
+}
+
 static VkResult
 panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
                          struct panvk_cmd_buffer *cmdbuf,
@@ -300,8 +391,9 @@ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
     * all earlier jobs that list one of its BOs (implicit fences, always
     * "write"), and the descriptor pool, sample position and attachment BOs
     * are shared between batches, so the chain only lists its tiler heap: the next batch that uses that heap then waits
-    * for this batch's fragment job, which reads it. Mappings stay alive
-    * without the list (Vulkan forbids freeing memory the GPU still uses).
+    * for this batch's fragment job, which reads it. That job lists the
+    * batch's BOs and keeps them mapped if the process dies (RP4-54, see
+    * panvk_queue_add_submit_bo()).
     *
     * Only batches with a fragment job do this: that job waits for this chain
     * and runs after earlier fragment jobs (one job slot, in order), so
@@ -595,6 +687,25 @@ panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue, struct vk_queue_subm
       }
    }
 
+   /* LOCAL (Valkyrie, RP4-54): the last batch with jobs lists every BO, see
+    * panvk_queue_add_submit_bo(). */
+   const struct panvk_batch *live_batch = NULL;
+   for (uint32_t j = submit->command_buffer_count; j-- > 0 && !live_batch;) {
+      struct panvk_cmd_buffer *cmdbuf =
+         container_of(submit->command_buffers[j], struct panvk_cmd_buffer, vk);
+
+      list_for_each_entry_rev(struct panvk_batch, batch, &cmdbuf->batches,
+                              node) {
+         if (batch->vtc_jc.first_job || batch->frag_jc.first_job) {
+            live_batch = batch;
+            break;
+         }
+      }
+   }
+
+   /* Re-issued batches list them too, see panvk_queue_add_submit_bo(). */
+   panvk_queue_refresh_live_bos(queue);
+
    for (uint32_t j = 0; j < submit->command_buffer_count; ++j) {
       struct panvk_cmd_buffer *cmdbuf =
          container_of(submit->command_buffers[j], struct panvk_cmd_buffer, vk);
@@ -636,15 +747,19 @@ panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue, struct vk_queue_subm
          bos[bo_idx++] = pan_kmod_bo_handle(dev->sample_positions->bo);
          assert(bo_idx == nr_bos);
 
-         /* Merge identical BO entries. */
-         for (unsigned x = 0; x < nr_bos; x++) {
-            for (unsigned y = x + 1; y < nr_bos;) {
-               if (bos[x] == bos[y])
-                  bos[y] = bos[--nr_bos];
-               else
-                  y++;
-            }
+         /* LOCAL (Valkyrie, RP4-54): each once, and every BO of the device
+          * on the submit's last batch, see panvk_queue_add_submit_bo(). */
+         if (batch == live_batch || batch->issued) {
+            util_dynarray_foreach(&queue->live_bos, uint32_t, handle)
+               panvk_queue_add_submit_bo(queue, *handle);
          }
+
+         for (unsigned i = 0; i < nr_bos; i++)
+            panvk_queue_add_submit_bo(queue, bos[i]);
+
+         uint32_t *submit_bos = queue->submit_bos.data;
+         unsigned nr_submit_bos =
+            util_dynarray_num_elements(&queue->submit_bos, uint32_t);
 
          unsigned nr_in_fences = 0;
          unsigned max_wait_event_syncobjs = util_dynarray_num_elements(
@@ -656,8 +771,10 @@ panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue, struct vk_queue_subm
          panvk_add_wait_event_syncobjs(batch, in_fences, &nr_in_fences);
 
          VkResult result =
-            panvk_queue_submit_batch(queue, cmdbuf, batch, bos, nr_bos,
-                                     in_fences, nr_in_fences, &flush);
+            panvk_queue_submit_batch(queue, cmdbuf, batch, submit_bos,
+                                     nr_submit_bos, in_fences, nr_in_fences,
+                                     &flush);
+         panvk_queue_reset_submit_bos(queue);
          if (result != VK_SUCCESS)
             return result;
 
@@ -750,6 +867,10 @@ panvk_per_arch(create_gpu_queue)(struct panvk_device *device,
 
    queue->pending_jobs_fd = -1;
    simple_mtx_init(&queue->pending_jobs_lock, mtx_plain);
+   util_dynarray_init(&queue->live_bos, NULL);
+   util_dynarray_init(&queue->submit_bos, NULL);
+   util_dynarray_init(&queue->live_bo_mask, NULL);
+   queue->live_bos_gen = UINT64_MAX;
    queue->vk.driver_submit = panvk_per_arch(gpu_queue_submit);
    *out_queue = &queue->vk;
    return VK_SUCCESS;
@@ -790,6 +911,9 @@ void panvk_per_arch(destroy_gpu_queue)(struct vk_queue *vk_queue)
    if (queue->pending_jobs_fd >= 0)
       close(queue->pending_jobs_fd);
    simple_mtx_destroy(&queue->pending_jobs_lock);
+   util_dynarray_fini(&queue->live_bos);
+   util_dynarray_fini(&queue->submit_bos);
+   util_dynarray_fini(&queue->live_bo_mask);
    if (queue->jm_ctx) {
       struct drm_panfrost_jm_ctx_destroy ctx_destroy = {
          .handle = queue->jm_ctx,

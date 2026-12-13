@@ -96,6 +96,11 @@ panvk_priv_bo_create(struct panvk_device *dev, uint64_t size, uint32_t flags,
 
    p_atomic_set(&priv_bo->refcnt, 1);
 
+   /* The tiler heaps are listed by the batches that use them, see
+    * panvk_device::live_bos. */
+   if (!(flags & PAN_KMOD_BO_FLAG_ALLOC_ON_FAULT))
+      panvk_device_track_bo(dev, bo);
+
    *out = priv_bo;
    return VK_SUCCESS;
 
@@ -141,6 +146,8 @@ panvk_priv_bo_destroy(struct panvk_priv_bo *priv_bo)
 {
    struct panvk_device *dev = priv_bo->dev;
 
+   panvk_device_untrack_bo(dev, priv_bo->bo);
+
    panvk_address_binding_report(dev, NULL, priv_bo->addr.dev,
                                 pan_kmod_bo_size(priv_bo->bo),
                                 VK_DEVICE_ADDRESS_BINDING_TYPE_UNBIND_EXT);
@@ -181,4 +188,45 @@ panvk_priv_bo_unref(struct panvk_priv_bo *priv_bo)
       return;
 
    panvk_priv_bo_destroy(priv_bo);
+}
+
+/* LOCAL (Valkyrie, RP4-54): see panvk_device::live_bos. */
+void
+panvk_device_track_bo(struct panvk_device *dev, struct pan_kmod_bo *bo)
+{
+   if (!dev->live_bos.enabled)
+      return;
+
+   simple_mtx_lock(&dev->live_bos.lock);
+   util_dynarray_append(&dev->live_bos.bos, bo);
+   dev->live_bos.gen++;
+   simple_mtx_unlock(&dev->live_bos.lock);
+}
+
+void
+panvk_device_untrack_bo(struct panvk_device *dev, struct pan_kmod_bo *bo)
+{
+   if (!dev->live_bos.enabled)
+      return;
+
+   simple_mtx_lock(&dev->live_bos.lock);
+   util_dynarray_foreach(&dev->live_bos.bos, struct pan_kmod_bo *, entry) {
+      if (*entry == bo) {
+         *entry = util_dynarray_pop(&dev->live_bos.bos, struct pan_kmod_bo *);
+         dev->live_bos.gen++;
+         break;
+      }
+   }
+   simple_mtx_unlock(&dev->live_bos.lock);
+}
+
+void
+panvk_device_live_bos_changed(struct panvk_device *dev)
+{
+   if (!dev->live_bos.enabled)
+      return;
+
+   simple_mtx_lock(&dev->live_bos.lock);
+   dev->live_bos.gen++;
+   simple_mtx_unlock(&dev->live_bos.lock);
 }

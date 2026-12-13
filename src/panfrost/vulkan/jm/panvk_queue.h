@@ -15,6 +15,7 @@
 #include "panvk_device.h"
 
 #include "util/simple_mtx.h"
+#include "util/u_dynarray.h"
 
 #include "vk_queue.h"
 
@@ -44,6 +45,15 @@ struct panvk_gpu_queue {
     * waiting on a fence, concurrently with submits. */
    int pending_jobs_fd;
    simple_mtx_t pending_jobs_lock;
+
+   /* LOCAL (Valkyrie, RP4-54): the GEM handles of panvk_device::live_bos as
+    * of live_bos_gen, minus shared BOs; the BO list of the batch being
+    * submitted, and the same handles as a bitmask (empty between batches).
+    * Only touched by the submit path. */
+   struct util_dynarray live_bos; /* uint32_t */
+   uint64_t live_bos_gen;
+   struct util_dynarray submit_bos; /* uint32_t */
+   struct util_dynarray live_bo_mask; /* BITSET_WORD */
 };
 
 VK_DEFINE_HANDLE_CASTS(panvk_gpu_queue, vk.base, VkQueue, VK_OBJECT_TYPE_QUEUE)

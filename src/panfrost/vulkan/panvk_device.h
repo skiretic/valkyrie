@@ -24,6 +24,7 @@
 
 #include "util/simple_mtx.h"
 #include "util/u_call_once.h"
+#include "util/u_dynarray.h"
 #include "util/u_printf.h"
 #include "util/vma.h"
 
@@ -144,6 +145,18 @@ struct panvk_device {
    struct {
       struct pandecode_context *decode_ctx;
    } debug;
+
+   /* LOCAL (Valkyrie, RP4-54): the BOs the GPU may access (device memory and
+    * driver BOs, not the growable tiler heaps), so the JM submit path can
+    * list them all, see panvk_queue_refresh_live_bos(). Only kept when
+    * enabled (JM). gen changes whenever the set or the sharing of one of its
+    * BOs changes. */
+   struct {
+      simple_mtx_t lock;
+      struct util_dynarray bos; /* struct pan_kmod_bo * */
+      uint64_t gen;
+      bool enabled;
+   } live_bos;
 
    struct {
       struct u_printf_ctx ctx;
@@ -283,6 +296,10 @@ panvk_as_free(struct panvk_device *device, uint64_t address, uint64_t size)
 
 struct vk_queue;
 struct vk_queue_submit;
+
+void panvk_device_track_bo(struct panvk_device *dev, struct pan_kmod_bo *bo);
+void panvk_device_untrack_bo(struct panvk_device *dev, struct pan_kmod_bo *bo);
+void panvk_device_live_bos_changed(struct panvk_device *dev);
 
 VkResult panvk_create_bind_queue(struct panvk_device *dev,
                                  const VkDeviceQueueCreateInfo *create_info,

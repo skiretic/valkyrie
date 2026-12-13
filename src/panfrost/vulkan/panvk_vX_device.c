@@ -604,6 +604,12 @@ panvk_per_arch(create_device)(struct panvk_physical_device *physical_device,
 
    simple_mtx_init(&device->as.lock, mtx_plain);
 
+   /* LOCAL (Valkyrie, RP4-54): before the first BO, see
+    * panvk_device::live_bos. */
+   simple_mtx_init(&device->live_bos.lock, mtx_plain);
+   util_dynarray_init(&device->live_bos.bos, NULL);
+   device->live_bos.enabled = PAN_ARCH < 10;
+
    panvk_device_init_mempools(device);
 
 #if PAN_ARCH >= 10
@@ -804,6 +810,8 @@ err_free_priv_bos:
    pan_kmod_vm_destroy(device->kmod.vm);
    cleanup_va_heaps(device);
    simple_mtx_destroy(&device->as.lock);
+   util_dynarray_fini(&device->live_bos.bos);
+   simple_mtx_destroy(&device->live_bos.lock);
 
 err_destroy_kdev:
    if (device->debug.decode_ctx)
@@ -855,6 +863,8 @@ panvk_per_arch(destroy_device)(struct panvk_device *device,
    pan_kmod_vm_destroy(device->kmod.vm);
    cleanup_va_heaps(device);
    simple_mtx_destroy(&device->as.lock);
+   util_dynarray_fini(&device->live_bos.bos);
+   simple_mtx_destroy(&device->live_bos.lock);
 
    if (device->debug.decode_ctx)
       pandecode_destroy_context(device->debug.decode_ctx);
