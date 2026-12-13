@@ -939,6 +939,146 @@ panvk_per_arch(gpu_queue_check_status)(struct vk_queue *vk_queue)
    return panvk_queue_poll_job_errors(queue);
 }
 
+/* LOCAL (Valkyrie): vkCmdWaitEvents may wait for an event that the host sets
+ * with vkSetEvent after vkQueueSubmit (outside a render pass). Until then the
+ * event's syncobj has no fence, the kernel can't wait for it
+ * (PANFROST_SUBMIT fails with EINVAL, which was reported as device lost),
+ * and the submit can't block: the thread that is going to set the event may
+ * be this one.
+ *
+ * JM has emulated timeline semaphores, so the runtime queues submits
+ * (VK_QUEUE_SUBMIT_MODE_DEFERRED, or THREADED) and only hands one to
+ * gpu_queue_submit once its timeline waits are ready. So each event has a
+ * timeline semaphore that vkSetEvent signals (panvk_event::host_sem), and a
+ * submit that waits for an event nothing has set yet (no fence, not set by an
+ * earlier command of the same call) also waits for the next value of it.
+ * vkSetEvent signals the syncobj first, then the semaphore, which flushes
+ * the queue. Not when submits are already held on the queue: one of them may
+ * set the event on the GPU, and the host would never set it. */
+VKAPI_ATTR VkResult VKAPI_CALL
+panvk_per_arch(QueueSubmit2)(VkQueue _queue, uint32_t submitCount,
+                             const VkSubmitInfo2 *pSubmits, VkFence _fence)
+{
+   VK_FROM_HANDLE(vk_queue, vk_queue, _queue);
+   struct panvk_device *dev = to_panvk_device(vk_queue->base.device);
+
+   if (vk_queue->queue_family_index != PANVK_QUEUE_FAMILY_GPU ||
+       vk_queue->submit.mode == VK_QUEUE_SUBMIT_MODE_IMMEDIATE)
+      return vk_common_QueueSubmit2(_queue, submitCount, pSubmits, _fence);
+
+   mtx_lock(&vk_queue->submit.mutex);
+   bool held = !list_is_empty(&vk_queue->submit.submits);
+   mtx_unlock(&vk_queue->submit.mutex);
+   if (held)
+      return vk_common_QueueSubmit2(_queue, submitCount, pSubmits, _fence);
+
+   struct util_dynarray set_events, extra;
+   uint32_t extra_end[submitCount];
+
+   util_dynarray_init(&set_events, NULL);
+   util_dynarray_init(&extra, NULL);
+
+   for (uint32_t i = 0; i < submitCount; i++) {
+      for (uint32_t c = 0; c < pSubmits[i].commandBufferInfoCount; c++) {
+         VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf,
+                        pSubmits[i].pCommandBufferInfos[c].commandBuffer);
+
+         list_for_each_entry(struct panvk_batch, batch, &cmdbuf->batches,
+                             node) {
+            util_dynarray_foreach(&batch->event_ops,
+                                  struct panvk_cmd_event_op, op) {
+               struct panvk_event *event = op->event;
+
+               if (op->type == PANVK_EVENT_OP_SET) {
+                  util_dynarray_append(&set_events, event);
+                  continue;
+               }
+
+               bool set_before = false;
+               util_dynarray_foreach(&set_events, struct panvk_event *, ev) {
+                  if (*ev != event)
+                     continue;
+                  /* A reset makes it unset again. */
+                  if (op->type == PANVK_EVENT_OP_RESET)
+                     *ev = NULL;
+                  else
+                     set_before = true;
+               }
+
+               if (op->type != PANVK_EVENT_OP_WAIT || set_before)
+                  continue;
+
+               /* Read before the syncobj, see panvk_per_arch(SetEvent). */
+               uint64_t next_set = p_atomic_read(&event->host_sets) + 1;
+
+               /* 0 when the syncobj has a fence, -ETIME when not. */
+               if (!pan_kmod_sync_wait(dev->kmod.dev, &event->syncobj, 1, 0,
+                                       DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT |
+                                          DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE,
+                                       NULL))
+                  continue;
+
+               VkSemaphoreSubmitInfo wait = {
+                  .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+                  .semaphore = event->host_sem,
+                  .value = next_set,
+                  .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+               };
+               util_dynarray_append(&extra, wait);
+            }
+         }
+      }
+      extra_end[i] = util_dynarray_num_elements(&extra, VkSemaphoreSubmitInfo);
+   }
+
+   util_dynarray_fini(&set_events);
+
+   if (!util_dynarray_num_elements(&extra, VkSemaphoreSubmitInfo)) {
+      util_dynarray_fini(&extra);
+      return vk_common_QueueSubmit2(_queue, submitCount, pSubmits, _fence);
+   }
+
+   VkSubmitInfo2 submits[submitCount];
+   VkSemaphoreSubmitInfo *waits[submitCount];
+   VkResult result = VK_SUCCESS;
+   const VkSemaphoreSubmitInfo *extra_waits = extra.data;
+
+   for (uint32_t i = 0; i < submitCount; i++) {
+      uint32_t start = i ? extra_end[i - 1] : 0;
+      uint32_t count = extra_end[i] - start;
+      uint32_t old_count = pSubmits[i].waitSemaphoreInfoCount;
+
+      submits[i] = pSubmits[i];
+      waits[i] = NULL;
+      if (!count)
+         continue;
+
+      waits[i] = malloc((old_count + count) * sizeof(*waits[i]));
+      if (!waits[i]) {
+         result = panvk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+         continue;
+      }
+
+      if (old_count) {
+         memcpy(waits[i], pSubmits[i].pWaitSemaphoreInfos,
+                old_count * sizeof(*waits[i]));
+      }
+      memcpy(&waits[i][old_count], &extra_waits[start],
+             count * sizeof(*waits[i]));
+      submits[i].waitSemaphoreInfoCount = old_count + count;
+      submits[i].pWaitSemaphoreInfos = waits[i];
+   }
+
+   if (result == VK_SUCCESS)
+      result = vk_common_QueueSubmit2(_queue, submitCount, submits, _fence);
+
+   for (uint32_t i = 0; i < submitCount; i++)
+      free(waits[i]);
+   util_dynarray_fini(&extra);
+
+   return result;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 panvk_per_arch(QueueWaitIdle)(VkQueue _queue)
 {
