@@ -51,7 +51,16 @@ struct panfrost_kmod_dev {
    struct pan_kmod_dev base;
    struct panfrost_kmod_vm *vm;
    struct panfrost_kmod_ops ops;
+
+   /* LOCAL (Valkyrie, RP4-78): end of the user VA the kernel gives this
+    * file, from the rp4pro GET_PARAM below. 0 = not queried (4 GB). */
+   uint64_t user_va_end;
 };
+
+/* LOCAL (Valkyrie, RP4-78): rp4pro kernels give 64-bit clients GPU VA up to
+ * 2^user_va_bits (executable BOs stay below 4 GB) and report the end here.
+ * Other kernels answer -EINVAL: there the VA ends at 4 GB. */
+#define PANFROST_PARAM_RP4PRO_USER_VA_END 0x52503403
 
 struct panfrost_kmod_bo {
    struct pan_kmod_bo base;
@@ -399,6 +408,13 @@ panfrost_kmod_dev_create(int fd, uint32_t flags,
 
    panfrost_dev_query_props(&panfrost_dev->base);
 
+   struct drm_panfrost_get_param va_end = {
+      .param = PANFROST_PARAM_RP4PRO_USER_VA_END,
+   };
+   if (!panfrost_kmod_get_param(&panfrost_dev->base, &va_end) &&
+       va_end.value > (1ull << 32))
+      panfrost_dev->user_va_end = va_end.value;
+
    return &panfrost_dev->base;
 
 kmod_init_fail:
@@ -657,9 +673,14 @@ panfrost_kmod_bo_make_unevictable(struct pan_kmod_bo *bo)
 static struct pan_kmod_va_range
 panfrost_kmod_dev_query_user_va_range(const struct pan_kmod_dev *dev)
 {
+   const struct panfrost_kmod_dev *panfrost_dev =
+      container_of(dev, struct panfrost_kmod_dev, base);
+   const uint64_t end = panfrost_dev->user_va_end ? panfrost_dev->user_va_end
+                                                  : PANFROST_KMOD_VA_END;
+
    return (struct pan_kmod_va_range){
       .start = PANFROST_KMOD_VA_START,
-      .size = PANFROST_KMOD_VA_END - PANFROST_KMOD_VA_START,
+      .size = end - PANFROST_KMOD_VA_START,
    };
 }
 

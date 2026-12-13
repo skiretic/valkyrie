@@ -231,9 +231,24 @@ get_device_heaps(struct panvk_physical_device *device,
    int host_coherent_not_cached_idx = -1;
    int host_cached_not_coherent_idx = -1;
 
-   const uint64_t heap_size =
+   uint64_t heap_size =
       os_get_gpu_heap_size(instance->drirc.misc.heap_memory_percent,
                            &instance->drirc.misc.heap_memory_percent);
+
+   /* LOCAL (Valkyrie, RP4-78): on panfrost every VkDeviceMemory gets its GPU
+    * VA from the kernel when it is allocated, so allocations fail once the
+    * user VA is full whatever RAM is left. Upstream panfrost has 4 GB of it
+    * (32 MB..4 GB), and the device keeps ~1 GB of that for itself (up to
+    * six 128 MB tiler heaps on v9, the poly heap and the descriptor/shader
+    * pools). Don't advertise a heap (and so a VK_EXT_memory_budget budget)
+    * that the VA can't hold: Cemu sizes its texture cache from it. rp4pro
+    * kernels give 64-bit clients up to 2^40 and say so (see
+    * panfrost_kmod_dev_query_user_va_range()), then RAM is the limit again. */
+   const struct pan_kmod_va_range user_va =
+      pan_kmod_dev_query_user_va_range(device->kmod.dev);
+   const uint64_t va_kept_by_driver = 1ull << 30;
+   if (user_va.size > va_kept_by_driver)
+      heap_size = MIN2(heap_size, user_va.size - va_kept_by_driver);
 
    device->memory.heap_count = 1;
    device->memory.heaps[0] = (VkMemoryHeap){
