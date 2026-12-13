@@ -231,9 +231,15 @@ get_device_heaps(struct panvk_physical_device *device,
    int host_coherent_not_cached_idx = -1;
    int host_cached_not_coherent_idx = -1;
 
-   const uint64_t heap_size =
+   uint64_t heap_size =
       os_get_gpu_heap_size(instance->drirc.misc.heap_memory_percent,
                            &instance->drirc.misc.heap_memory_percent);
+
+   /* LOCAL (Valkyrie): everything must also fit in the GPU VA space (4 GiB
+    * on panfrost, less than the RAM of some devices), as turnip does for its
+    * limited-VA configurations. */
+   heap_size =
+      MIN2(heap_size, pan_kmod_dev_query_user_va_range(device->kmod.dev).size);
 
    device->memory.heap_count = 1;
    device->memory.heaps[0] = (VkMemoryHeap){
