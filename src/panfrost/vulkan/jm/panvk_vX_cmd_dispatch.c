@@ -304,6 +304,19 @@ cmd_dispatch(struct panvk_cmd_buffer *cmdbuf, struct panvk_dispatch_info *info)
                   indirect ? MALI_JOB_TYPE_NOT_STARTED : MALI_JOB_TYPE_COMPUTE,
                   false, false, 0, copy_desc_dep, &job, false);
 
+#if PAN_ARCH == 9
+   /* LOCAL (Valkyrie, valkyrie-perf2): the next render pass may continue
+    * this batch, see state.jm_compute_open. */
+   if (!indirect && !PANVK_DEBUG(NO_COPY_FOLD) &&
+       cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
+       !util_dynarray_num_elements(&batch->event_ops,
+                                   struct panvk_cmd_event_op)) {
+      cmdbuf->state.jm_compute_open = true;
+      clear_dirty_after_dispatch(cmdbuf);
+      return;
+   }
+#endif
+
    panvk_per_arch(cmd_close_batch)(cmdbuf);
    clear_dirty_after_dispatch(cmdbuf);
 }

@@ -173,6 +173,16 @@ struct panvk_cmd_buffer {
             } att[MAX_RTS + 2];
          } sig;
       } jm_merge;
+
+      /* LOCAL (Valkyrie, valkyrie-perf2): compute fold (v9). cur_batch holds
+       * only the compute job of the last dispatch (Cemu: a 1 KB
+       * vkCmdCopyBuffer, done with a compute shader, before almost every
+       * other pass). The next render pass continues that batch behind a
+       * NULL barrier job instead of submitting it as a kernel job of its
+       * own; buffer and memory barriers in between stay in the batch. Any
+       * cmd_close_batch() clears it. PANVK_DEBUG=no_copy_fold turns it
+       * off. */
+      bool jm_compute_open;
    } state;
 };
 
@@ -235,7 +245,7 @@ void panvk_per_arch(cmd_close_batch)(struct panvk_cmd_buffer *cmdbuf);
 static inline void
 panvk_cmd_jm_merge_flush(struct panvk_cmd_buffer *cmdbuf)
 {
-   if (cmdbuf->state.jm_merge.open)
+   if (cmdbuf->state.jm_merge.open || cmdbuf->state.jm_compute_open)
       panvk_per_arch(cmd_close_batch)(cmdbuf);
 }
 

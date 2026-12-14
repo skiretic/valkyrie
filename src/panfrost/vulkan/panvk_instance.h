@@ -44,6 +44,7 @@ enum panvk_debug_flags {
    PANVK_DEBUG_NO_LIVE_BOS = 1 << 26,
    PANVK_DEBUG_ZS_PRELOAD_EARLY = 1 << 27,
    PANVK_DEBUG_NO_RP_MERGE = 1 << 28,
+   PANVK_DEBUG_NO_COPY_FOLD = 1 << 29,
 };
 
 extern uint64_t panvk_debug;
@@ -55,7 +56,8 @@ extern uint64_t panvk_debug;
 struct panvk_valk_stats {
    uint64_t submits, batches, vtc_jobs, frag_jobs, bos, reissued,
       reissue_wait_ns, submit_ns, barriers, barrier_rp_splits, dep_now,
-      dep_lazy, dep_lazy_resolved, rp_merges, rp_merge_splits, rp_merge_ends;
+      dep_lazy, dep_lazy_resolved, rp_merges, rp_merge_splits, rp_merge_ends,
+      compute_folds;
 };
 
 extern bool panvk_valk_stats_on;

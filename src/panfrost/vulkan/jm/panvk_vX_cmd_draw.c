@@ -4144,10 +4144,47 @@ panvk_per_arch(CmdBeginRendering)(VkCommandBuffer commandBuffer,
        *
        * XXX: Rewrite events to not close and open batch and add an assert here.
        */
-      if (cmdbuf->cur_batch)
+#if PAN_ARCH == 9
+      /* LOCAL (Valkyrie, valkyrie-perf2): continue the batch of the last
+       * dispatch (state.jm_compute_open): it holds compute jobs only. Kept
+       * open through cmd_init_render_state(), whose barrier keeps it. */
+      bool fold = cmdbuf->state.jm_compute_open && cmdbuf->cur_batch &&
+                  !resuming && !cmdbuf->cur_batch->fb.desc.gpu &&
+                  !cmdbuf->cur_batch->frag_jc.first_job &&
+                  !cmdbuf->cur_batch->vtc_jc.first_tiler;
+#else
+      bool fold = false;
+#endif
+      if (cmdbuf->cur_batch && !fold)
          panvk_per_arch(cmd_close_batch)(cmdbuf);
 
       panvk_per_arch(cmd_init_render_state)(cmdbuf, pRenderingInfo);
+
+#if PAN_ARCH == 9
+      if (fold && cmdbuf->cur_batch) {
+         struct panvk_batch *batch = cmdbuf->cur_batch;
+         struct pan_ptr ptr = panvk_cmd_alloc_desc(cmdbuf, JOB_HEADER);
+
+         cmdbuf->state.jm_compute_open = false;
+         if (ptr.gpu) {
+            /* Jobs start in chain order: everything added from here on
+             * starts after the compute jobs completed. */
+            util_dynarray_append(&batch->jobs, ptr.cpu);
+            pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_NULL, true, false,
+                           0, 0, &ptr, false);
+            /* The batch had no fragment job, so its chain waited for all
+             * earlier work at submit; keep that. What barriers since the
+             * dispatch asked of the next batch is covered by it. */
+            batch->no_frag_dep = false;
+            cmdbuf->state.jm_no_frag_dep = true;
+            VALK_STAT_ADD(compute_folds, 1);
+         } else {
+            panvk_per_arch(cmd_close_batch)(cmdbuf);
+         }
+      } else if (fold) {
+         cmdbuf->state.jm_compute_open = false;
+      }
+#endif
       cmdbuf->state.gfx.render.fb.needs_load = !resuming;
       state->render.fb_barrier_roa = 0;
 #if PAN_ARCH == 9

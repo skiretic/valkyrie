@@ -157,6 +157,7 @@ panvk_per_arch(cmd_close_batch)(struct panvk_cmd_buffer *cmdbuf)
     * fragment work before the batch, not for the batch's own earlier passes:
     * the next batch waits for all of it. */
    cmdbuf->state.jm_merge.open = false;
+   cmdbuf->state.jm_compute_open = false;
    if (batch && cmdbuf->state.jm_merge.merged)
       panvk_cmd_jm_add_frag_dep(cmdbuf);
 #endif
@@ -1032,6 +1033,20 @@ panvk_per_arch(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
    }
 #endif
 
+#if PAN_ARCH == 9
+   /* LOCAL (Valkyrie, valkyrie-perf2): after a dispatch whose batch may be
+    * continued by the next render pass (state.jm_compute_open), a barrier
+    * without image barriers keeps the batch open: jobs added later to its
+    * chain start after a NULL barrier job (see CmdBeginRendering), its
+    * fragment job after the whole chain. Image barriers close it. */
+   if (cmdbuf->state.jm_compute_open &&
+       pDependencyInfo->imageMemoryBarrierCount)
+      panvk_per_arch(cmd_close_batch)(cmdbuf);
+   bool keep_batch = cmdbuf->state.jm_compute_open;
+#else
+   bool keep_batch = false;
+#endif
+
    VALK_STAT_ADD(barriers, 1);
    switch (barrier_frag_to_vtc_kind(pDependencyInfo)) {
    case PANVK_FRAG_DEP_NOW:
@@ -1051,7 +1066,7 @@ panvk_per_arch(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
     * FIXME: We can probably do better with a CacheFlush job that has the
     * barrier flag set to true.
     */
-   if (cmdbuf->cur_batch) {
+   if (cmdbuf->cur_batch && !keep_batch) {
       if (cmdbuf->state.gfx.render.in_render_pass)
          VALK_STAT_ADD(barrier_rp_splits, 1);
       panvk_per_arch(cmd_close_batch)(cmdbuf);
@@ -1207,6 +1222,7 @@ panvk_per_arch(BeginCommandBuffer)(VkCommandBuffer commandBuffer,
    panvk_cmd_jm_add_frag_dep(cmdbuf);
    cmdbuf->state.jm_vs_frag_dep = false;
    memset(&cmdbuf->state.jm_merge, 0, sizeof(cmdbuf->state.jm_merge));
+   cmdbuf->state.jm_compute_open = false;
    cmdbuf->one_time_submit =
       pBeginInfo->flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 

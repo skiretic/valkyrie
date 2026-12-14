@@ -67,6 +67,7 @@ static const struct debug_control panvk_debug_options[] = {
    {"no_live_bos", PANVK_DEBUG_NO_LIVE_BOS},
    {"zs_preload_early", PANVK_DEBUG_ZS_PRELOAD_EARLY},
    {"no_rp_merge", PANVK_DEBUG_NO_RP_MERGE},
+   {"no_copy_fold", PANVK_DEBUG_NO_COPY_FOLD},
    {NULL, 0},
 };
 
@@ -105,13 +106,15 @@ panvk_valk_stats_print(void)
               " reissue_wait_ms=%.1f submit_ms=%.1f barriers=%" PRIu64
               " rp_splits=%" PRIu64 " dep_now=%" PRIu64 " dep_lazy=%" PRIu64
               " lazy_resolved=%" PRIu64 " rp_open=%" PRIu64
-              " rp_merges=%" PRIu64 " rp_merge_splits=%" PRIu64 "\n",
+              " rp_merges=%" PRIu64 " rp_merge_splits=%" PRIu64
+              " compute_folds=%" PRIu64 "\n",
               (now - t0) / 1e9, (now - last) / 1e9, d.submits, d.batches,
               d.vtc_jobs, d.frag_jobs,
               d.batches ? (double)d.bos / d.batches : 0.0, d.reissued,
               d.reissue_wait_ns / 1e6, d.submit_ns / 1e6, d.barriers,
               d.barrier_rp_splits, d.dep_now, d.dep_lazy, d.dep_lazy_resolved,
-              d.rp_merge_ends, d.rp_merges, d.rp_merge_splits);
+              d.rp_merge_ends, d.rp_merges, d.rp_merge_splits,
+              d.compute_folds);
       prev = c;
       last = now;
    }
