@@ -2552,6 +2552,9 @@ panvk_per_arch(xfb_passthrough_gs)(struct panvk_device *dev,
                                           false);
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_GEOMETRY,
                                                   options, "xfb passthrough");
+   /* Stands in for an application GS: compile it like one (Kraid choice,
+    * IDVS point size handling, debug dumps). */
+   b.shader->info.internal = false;
    poly_nir_passthrough_gs(&b, key);
    free(key);
 
