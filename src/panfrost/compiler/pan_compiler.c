@@ -375,7 +375,10 @@ pan_shader_update_info(struct pan_shader_info *info, nir_shader *s,
    if (arch >= 6 && arch < 9)
       info->attribute_count += BITSET_LAST_BIT(s->info.texture_buffers);
    info->writes_global = s->info.writes_memory;
-   info->reads_ordered_mem = pan_nir_reads_ordered_mem(s);
+   /* Or-ed: on Valhall this runs once per IDVS variant (position, then
+    * varying), and a texture fetch that only feeds gl_Position lives in the
+    * position variant alone. Callers zero the info struct. */
+   info->reads_ordered_mem |= pan_nir_reads_ordered_mem(s);
    info->ubo_count = s->info.num_ubos;
 
    info->sampler_count = info->texture_count =
