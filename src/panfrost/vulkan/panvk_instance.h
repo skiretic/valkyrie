@@ -48,11 +48,10 @@ enum panvk_debug_flags {
    PANVK_DEBUG_NO_COPY_MERGE = 1 << 30,
 };
 
-/* LOCAL (Valkyrie, RP4-71): VK_EXT_transform_feedback on v9 JM. Off by
- * default until its dEQP group is clean (see research/valkyrie-xfb.md). Kept
- * out of the enum (and away from its 32-bit range) so other knobs can be
- * added there without clashing. */
-#define PANVK_DEBUG_XFB (1ull << 40)
+/* LOCAL (Valkyrie, RP4-71): PANVK_DEBUG=no_xfb hides VK_EXT_transform_feedback
+ * on v9 JM (see research/valkyrie-xfb.md). Kept out of the enum (and away from
+ * its 32-bit range) so other knobs can be added there without clashing. */
+#define PANVK_DEBUG_NO_XFB (1ull << 40)
 /* LOCAL (Valkyrie, RP4-71): VK_EXT_primitives_generated_query on v9 JM. */
 #define PANVK_DEBUG_PGQ (1ull << 41)
 

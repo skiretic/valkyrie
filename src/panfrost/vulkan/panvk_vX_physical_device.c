@@ -211,8 +211,8 @@ panvk_per_arch(get_physical_device_extensions)(
       .EXT_rgba10x6_formats = PAN_ARCH >= 11,
       .EXT_robustness2 = PAN_ARCH >= 10,
       /* LOCAL (Valkyrie, RP4-71): transform feedback through libpoly, v9
-       * JM only, behind PANVK_DEBUG=xfb for now. */
-      .EXT_transform_feedback = PAN_ARCH == 9 && PANVK_DEBUG(XFB),
+       * JM only (PANVK_DEBUG=no_xfb hides it). */
+      .EXT_transform_feedback = PAN_ARCH == 9 && !PANVK_DEBUG(NO_XFB),
       .EXT_sampler_filter_minmax = PAN_ARCH >= 10,
       .EXT_scalar_block_layout = true,
       .EXT_separate_stencil_usage = true,
@@ -645,11 +645,11 @@ panvk_per_arch(get_physical_device_features)(
       /* VK_EXT_provoking_vertex */
       .provokingVertexLast = true,
       .transformFeedbackPreservesProvokingVertex =
-         PAN_ARCH == 9 && PANVK_DEBUG(XFB),
+         PAN_ARCH == 9 && !PANVK_DEBUG(NO_XFB),
 
       /* VK_EXT_transform_feedback (LOCAL, Valkyrie RP4-71) */
-      .transformFeedback = PAN_ARCH == 9 && PANVK_DEBUG(XFB),
-      .geometryStreams = PAN_ARCH == 9 && PANVK_DEBUG(XFB),
+      .transformFeedback = PAN_ARCH == 9 && !PANVK_DEBUG(NO_XFB),
+      .geometryStreams = PAN_ARCH == 9 && !PANVK_DEBUG(NO_XFB),
 
       /* v7 doesn't support AFBC(BGR). We need to tweak the texture swizzle to
        * make it work, which forces us to apply the same swizzle on the border
@@ -1358,7 +1358,7 @@ panvk_per_arch(get_physical_device_properties)(
       /* VK_EXT_provoking_vertex */
       .provokingVertexModePerPipeline = false,
       .transformFeedbackPreservesTriangleFanProvokingVertex =
-         PAN_ARCH == 9 && PANVK_DEBUG(XFB),
+         PAN_ARCH == 9 && !PANVK_DEBUG(NO_XFB),
 
       /* VK_EXT_transform_feedback (LOCAL, Valkyrie RP4-71): libpoly limits,
        * as Honeykrisp. */
