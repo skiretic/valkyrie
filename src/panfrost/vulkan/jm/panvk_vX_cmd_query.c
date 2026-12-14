@@ -15,6 +15,7 @@
 #include "genxml/gen_macros.h"
 
 #include "panvk_buffer.h"
+#include "panvk_cmd_alloc.h"
 #include "panvk_cmd_buffer.h"
 #include "panvk_cmd_meta.h"
 #include "panvk_cmd_precomp.h"
@@ -97,6 +98,53 @@ close_batch(struct panvk_cmd_buffer *cmd, bool had_batch)
    if (!had_batch)
       panvk_per_arch(cmd_close_batch)(cmd);
 }
+
+#if PAN_ARCH == 9
+/* LOCAL (Valkyrie, RP4-71): an occlusion query and a statistics query that
+ * counts fragment shader invocations start to overlap; the occlusion query
+ * keeps the counter (see panlib_jm_oq_snapshot()). Barrier job: after the
+ * write jobs that zeroed the reports. */
+static void
+jm_stats_oq_overlap_begin(struct panvk_cmd_buffer *cmd, uint64_t oq_report)
+{
+   struct pan_ptr snap = panvk_cmd_alloc_dev_mem(cmd, desc, 8, 8);
+   if (!snap.gpu)
+      return;
+
+   const struct panlib_jm_oq_snapshot_args args = {
+      .snap = snap.gpu,
+      .oq = oq_report,
+   };
+   struct panvk_precomp_ctx precomp_ctx = panvk_per_arch(precomp_cs)(cmd);
+   panlib_jm_oq_snapshot_struct(&precomp_ctx, panlib_1d(1),
+                                PANLIB_BARRIER_JM_BARRIER, args);
+   cmd->state.jm_stats.oq_src = oq_report;
+   cmd->state.jm_stats.oq_snap = snap.gpu;
+}
+
+/* The overlap ends: add what the occlusion counter counted meanwhile to the
+ * fragment shader invocations. Called after the batch was closed, so the
+ * fragment jobs are done. */
+static void
+jm_stats_oq_overlap_end(struct panvk_cmd_buffer *cmd)
+{
+   const uint64_t fs_addr = panvk_cmd_jm_stat_addr(
+      cmd, VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT);
+
+   if (cmd->state.jm_stats.oq_snap && fs_addr) {
+      const struct panlib_jm_oq_delta_args args = {
+         .fs = fs_addr,
+         .oq = cmd->state.jm_stats.oq_src,
+         .snap = cmd->state.jm_stats.oq_snap,
+      };
+      struct panvk_precomp_ctx precomp_ctx = panvk_per_arch(precomp_cs)(cmd);
+      panlib_jm_oq_delta_struct(&precomp_ctx, panlib_1d(1),
+                                PANLIB_BARRIER_JM_BARRIER, args);
+   }
+   cmd->state.jm_stats.oq_src = 0;
+   cmd->state.jm_stats.oq_snap = 0;
+}
+#endif
 
 static void
 panvk_emit_clear_queries(struct panvk_cmd_buffer *cmd,
@@ -219,6 +267,11 @@ panvk_per_arch(CmdBeginQueryIndexedEXT)(VkCommandBuffer commandBuffer,
                addr + i * sizeof(struct panvk_query_report), 0);
          }
       }
+#if PAN_ARCH == 9
+      if (panvk_cmd_jm_stat_addr(
+             cmd, VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT))
+         jm_stats_oq_overlap_begin(cmd, report_addr);
+#endif
       break;
    }
 #if PAN_ARCH == 9
@@ -250,6 +303,8 @@ panvk_per_arch(CmdBeginQueryIndexedEXT)(VkCommandBuffer commandBuffer,
          cmd->state.gfx.occlusion_query.mode = MALI_OCCLUSION_MODE_COUNTER;
          cmd->state.jm_stats.fs_oq = true;
          gfx_state_set_dirty(cmd, OQ);
+      } else if (fs_addr) {
+         jm_stats_oq_overlap_begin(cmd, cmd->state.gfx.occlusion_query.ptr);
       }
       break;
    }
@@ -290,6 +345,9 @@ panvk_per_arch(CmdEndQueryIndexedEXT)(VkCommandBuffer commandBuffer,
       cmd->state.gfx.occlusion_query.ptr = 0;
       cmd->state.gfx.occlusion_query.mode = MALI_OCCLUSION_MODE_DISABLED;
 #if PAN_ARCH == 9
+      if (cmd->state.jm_stats.oq_snap)
+         jm_stats_oq_overlap_end(cmd);
+
       /* Give the counter back to an active statistics query. */
       const uint64_t fs_addr = panvk_cmd_jm_stat_addr(
          cmd, VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT);
@@ -304,6 +362,8 @@ panvk_per_arch(CmdEndQueryIndexedEXT)(VkCommandBuffer commandBuffer,
    }
 #if PAN_ARCH == 9
    case VK_QUERY_TYPE_PIPELINE_STATISTICS: {
+      if (cmd->state.jm_stats.oq_snap)
+         jm_stats_oq_overlap_end(cmd);
       if (cmd->state.jm_stats.fs_oq) {
          cmd->state.gfx.occlusion_query.ptr = 0;
          cmd->state.gfx.occlusion_query.mode = MALI_OCCLUSION_MODE_DISABLED;
@@ -351,8 +411,10 @@ panvk_meta_copy_query_pool_results(struct panvk_cmd_buffer *cmd,
    bool had_batch;
    open_batch(cmd, &had_batch);
    struct panvk_precomp_ctx precomp_ctx = panvk_per_arch(precomp_cs)(cmd);
+   /* LOCAL (Valkyrie, RP4-71): a barrier, like the reset (a reset or a
+    * statistics add just before must be done). */
    panlib_copy_query_result_struct(&precomp_ctx, panlib_1d(query_count),
-                                   PANLIB_BARRIER_NONE, push);
+                                   PANLIB_BARRIER_JM_BARRIER, push);
    close_batch(cmd, had_batch);
 }
 

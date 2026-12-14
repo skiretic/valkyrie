@@ -209,6 +209,9 @@ struct panvk_cmd_buffer {
          uint64_t addr;
          VkQueryPipelineStatisticFlags flags;
          bool fs_oq;
+         /* While an occlusion query owns the counter: its report, and a
+          * snapshot of it taken when the overlap began (0 = none). */
+         uint64_t oq_src, oq_snap;
       } jm_stats;
    } state;
 };

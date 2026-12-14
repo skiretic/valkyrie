@@ -174,4 +174,25 @@ panlib_clear_query_result(uint64_t pool_addr, global uint32_t *available_addr,
       report_addr[i] = 0;
 }
 
+#if PAN_ARCH == 9
+/* LOCAL (Valkyrie, RP4-71): fragment shader invocations of a pipeline
+ * statistics query while an occlusion query owns the occlusion counter:
+ * snapshot the counter when the two start to overlap, add what it counted
+ * since then when they stop. */
+KERNEL(1)
+panlib_jm_oq_snapshot(global uint64_t *snap, global uint64_t *oq)
+{
+   *snap = *oq;
+}
+
+KERNEL(1)
+panlib_jm_oq_delta(global uint32_t *fs, global uint64_t *oq,
+                   global uint64_t *snap)
+{
+   const uint64_t now = *oq, then = *snap;
+   if (now > then)
+      *fs += (uint32_t)(now - then);
+}
+#endif
+
 #endif
