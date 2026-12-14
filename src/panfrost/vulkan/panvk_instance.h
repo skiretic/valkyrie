@@ -40,6 +40,7 @@ enum panvk_debug_flags {
    PANVK_DEBUG_FB_BARRIER_PRIM = 1 << 22,
    PANVK_DEBUG_FLUSH_EVERY_JOB = 1 << 23,
    PANVK_DEBUG_NO_LAZY_VS_DEP = 1 << 24,
+   PANVK_DEBUG_FULL_BO_LISTS = 1 << 25,
 };
 
 extern uint64_t panvk_debug;

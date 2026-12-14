@@ -716,6 +716,29 @@ panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue, struct vk_queue_subm
          container_of(submit->command_buffers[j], struct panvk_cmd_buffer, vk);
 
       list_for_each_entry(struct panvk_batch, batch, &cmdbuf->batches, node) {
+         const bool list_live = batch == live_batch || batch->issued;
+
+         /* LOCAL (Valkyrie, valkyrie-perf): short BO lists.
+          *
+          * Each BO a job lists costs kernel time in PANFROST_SUBMIT (handle
+          * lookup, mapping reference, reservation lock, an implicit-sync
+          * dependency and fence per BO, ~0.4 us each): with the command
+          * buffer's pools listed on every job, MK8 spent ~8 ms per frame
+          * there. The lists do two jobs, and neither needs the pools:
+          *
+          * - Lifetime: the submit's last batch (and every re-issued batch)
+          *   lists every BO of the device, pools and memory included, and
+          *   completes after the other jobs of the submit (RP4-54, see
+          *   panvk_queue_add_submit_bo()).
+          * - Ordering: our own jobs are ordered explicitly (queue->sync, the
+          *   fragment ring, events). Implicit sync is still needed against
+          *   other processes for shared BOs (WSI images, dma-bufs), and the
+          *   tiler heap ring relies on it, so those stay listed. The sample
+          *   positions BO is one cheap entry; it stays too.
+          *
+          * PANVK_DEBUG=full_bo_lists lists everything, as before. */
+         const bool full_lists = list_live || PANVK_DEBUG(FULL_BO_LISTS);
+
          /* FIXME: should be done at the batch level */
          unsigned nr_bos = panvk_pool_num_bos(&cmdbuf->desc_pool) +
                            panvk_pool_num_bos(&cmdbuf->varying_pool) +
@@ -727,25 +750,31 @@ panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue, struct vk_queue_subm
          unsigned bo_idx = 0;
          uint32_t bos[nr_bos];
 
-         panvk_pool_get_bo_handles(&cmdbuf->desc_pool, &bos[bo_idx]);
-         bo_idx += panvk_pool_num_bos(&cmdbuf->desc_pool);
+         if (full_lists) {
+            panvk_pool_get_bo_handles(&cmdbuf->desc_pool, &bos[bo_idx]);
+            bo_idx += panvk_pool_num_bos(&cmdbuf->desc_pool);
 
-         panvk_pool_get_bo_handles(&cmdbuf->varying_pool, &bos[bo_idx]);
-         bo_idx += panvk_pool_num_bos(&cmdbuf->varying_pool);
+            panvk_pool_get_bo_handles(&cmdbuf->varying_pool, &bos[bo_idx]);
+            bo_idx += panvk_pool_num_bos(&cmdbuf->varying_pool);
 
-         panvk_pool_get_bo_handles(&cmdbuf->tls_pool, &bos[bo_idx]);
-         bo_idx += panvk_pool_num_bos(&cmdbuf->tls_pool);
+            panvk_pool_get_bo_handles(&cmdbuf->tls_pool, &bos[bo_idx]);
+            bo_idx += panvk_pool_num_bos(&cmdbuf->tls_pool);
 
-         u_foreach_bit(c, cmdbuf->shared_tls_mask)
-            bos[bo_idx++] = pan_kmod_bo_handle(dev->shared_tls.bos[c]->bo);
+            u_foreach_bit(c, cmdbuf->shared_tls_mask)
+               bos[bo_idx++] = pan_kmod_bo_handle(dev->shared_tls.bos[c]->bo);
+         }
 
-         for (unsigned i = 0; i < batch->fb.bo_count; i++)
-            bos[bo_idx++] = pan_kmod_bo_handle(batch->fb.bos[i]);
+         for (unsigned i = 0; i < batch->fb.bo_count; i++) {
+            if (full_lists || panvk_bo_is_shared(batch->fb.bos[i]))
+               bos[bo_idx++] = pan_kmod_bo_handle(batch->fb.bos[i]);
+         }
 
-         if (batch->blit.src)
+         if (batch->blit.src &&
+             (full_lists || panvk_bo_is_shared(batch->blit.src)))
             bos[bo_idx++] = pan_kmod_bo_handle(batch->blit.src);
 
-         if (batch->blit.dst)
+         if (batch->blit.dst &&
+             (full_lists || panvk_bo_is_shared(batch->blit.dst)))
             bos[bo_idx++] = pan_kmod_bo_handle(batch->blit.dst);
 
          /* A batch that prepared a tiler context lists its heap even
@@ -754,7 +783,8 @@ panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue, struct vk_queue_subm
             bos[bo_idx++] = pan_kmod_bo_handle(batch->tiler_heap->bo);
 
          bos[bo_idx++] = pan_kmod_bo_handle(dev->sample_positions->bo);
-         assert(bo_idx == nr_bos);
+         assert(bo_idx <= nr_bos);
+         nr_bos = bo_idx;
 
          /* LOCAL (Valkyrie, RP4-54): each once, and every BO of the device
           * on the submit's last batch and on re-issued batches, see
@@ -764,7 +794,6 @@ panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue, struct vk_queue_subm
           * so other threads can allocate and free meanwhile; nothing else
           * submits to queue->sync in between, so the wait there returns at
           * once. */
-         const bool list_live = batch == live_batch || batch->issued;
          if (list_live) {
             const int64_t w0 = unlikely(panvk_valk_stats_on) && batch->issued
                                   ? os_time_get_nano()

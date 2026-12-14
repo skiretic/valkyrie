@@ -63,6 +63,7 @@ static const struct debug_control panvk_debug_options[] = {
    {"fb_barrier_prim", PANVK_DEBUG_FB_BARRIER_PRIM},
    {"flush_every_job", PANVK_DEBUG_FLUSH_EVERY_JOB},
    {"no_lazy_vs_dep", PANVK_DEBUG_NO_LAZY_VS_DEP},
+   {"full_bo_lists", PANVK_DEBUG_FULL_BO_LISTS},
    {NULL, 0},
 };
 
