@@ -309,7 +309,12 @@ panvk_per_arch(CmdEndQueryIndexedEXT)(VkCommandBuffer commandBuffer,
          panlib_jm_pgq_add_struct(
             &precomp_ctx, panlib_1d_with_jm_deps(1, batch->jm_xfb_last_job, 0),
             PANLIB_BARRIER_NONE, args);
-         batch->jm_xfb_last_job = batch->vtc_jc.job_index;
+
+         /* The availability below must not reach memory before the sum:
+          * write it from the next batch, after this one's end flush. */
+         batch->host_reads = true;
+         panvk_per_arch(cmd_close_batch)(cmd);
+         batch = panvk_per_arch(cmd_open_batch)(cmd);
       }
       if (index == 0)
          cmd->state.gfx.xfb.pgq_direct = 0;
