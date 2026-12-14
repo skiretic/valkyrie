@@ -32,6 +32,7 @@
 
 #include "drm-uapi/panfrost_drm.h"
 
+#include "util/bitset.h"
 #include "util/libsync.h"
 
 /* LOCAL (Valkyrie, RP4-59): job bits of the rp4pro kernel's panfrost, not in
@@ -221,6 +222,100 @@ panvk_submit_flush_bits(struct panvk_submit_flush *fl,
    return bits;
 }
 
+/* LOCAL (Valkyrie, RP4-54): the BOs each submit lists.
+ *
+ * When a process dies, the kernel closes its GEM handles (drm_gem_release)
+ * before panfrost's postclose stops its jobs. Closing the last handle of a BO
+ * unmaps it from the GPU unless a job that is still queued or running lists it
+ * in its BO handles (the job holds a reference to the mapping). A job that is
+ * still running then reads an unmapped page and faults ("CPU page table has
+ * no entry"). The jobs read far more than the batch's own BOs: device memory
+ * (vertex and index buffers, textures, storage buffers), descriptor pools,
+ * shaders.
+ *
+ * So the last batch of each vkQueueSubmit also lists every BO of the device
+ * (panvk_device::live_bos, from a list rebuilt only when that set changes).
+ * Its last job completes after every other job of the submit (see struct
+ * panvk_submit_flush), so while any job of the submit is queued or running,
+ * that job is too and keeps all the mappings. Every job listing them all
+ * would cost ~0.35 us of kernel time per BO and submit (vkmark on the G77):
+ * with ~100 passes per frame and a few hundred BOs, milliseconds per frame.
+ * A batch that is issued again (command buffer submitted more than once)
+ * lists them as well: the CPU waits for the GPU before re-issuing each such
+ * batch (panvk_queue_submit_batch), so a vkQueueSubmit of re-used command
+ * buffers lasts as long as its GPU work, and a kill there would otherwise
+ * leave the running batch without the list; the kernel time is nothing next
+ * to that wait. What this leaves open: a kill in the middle of a
+ * vkQueueSubmit of fresh batches, between its ioctls, while earlier jobs of
+ * it run and no earlier submit's last job is left on the GPU.
+ *
+ * Listing more BOs adds no ordering: every listed BO is an implicit "write"
+ * dependency on the earlier jobs listing it, and the last job already
+ * completes after all of them. The vertex/tiler chains that overlap earlier
+ * fragment jobs (vtc_indep in panvk_queue_submit_batch) still list only their
+ * tiler heap, which is why the tiler heaps stay out of live_bos (see
+ * panvk_priv_bo_create): the heap ring relies on the next batch on a heap
+ * waiting only for the previous batch on it. Shared (imported or exported)
+ * BOs stay out too: listing them would order our jobs after other processes'
+ * use of them (the compositor's); the batches that render to or blit them
+ * list them, as before.
+ *
+ * dev->live_bos.lock is held from the copy of the handles until the batch's
+ * ioctls are done: another thread may free memory (or a driver BO) this
+ * submit does not use, and a handle closed in between makes PANFROST_SUBMIT
+ * fail (ENOENT) and the queue lost. */
+static void
+panvk_queue_add_submit_bo(struct panvk_gpu_queue *queue, uint32_t handle)
+{
+   unsigned words =
+      util_dynarray_num_elements(&queue->live_bo_mask, BITSET_WORD);
+
+   if (handle >= words * BITSET_WORDBITS) {
+      unsigned new_words = MAX2(BITSET_WORDS(handle + 1), 2 * words);
+      BITSET_WORD *w = util_dynarray_grow(&queue->live_bo_mask, BITSET_WORD,
+                                          new_words - words);
+      memset(w, 0, (new_words - words) * sizeof(*w));
+   }
+
+   BITSET_WORD *mask = queue->live_bo_mask.data;
+   if (BITSET_TEST(mask, handle))
+      return;
+
+   BITSET_SET(mask, handle);
+   util_dynarray_append(&queue->submit_bos, handle);
+}
+
+/* Empty the batch's BO list and its bitmask. */
+static void
+panvk_queue_reset_submit_bos(struct panvk_gpu_queue *queue)
+{
+   BITSET_WORD *mask = queue->live_bo_mask.data;
+
+   util_dynarray_foreach(&queue->submit_bos, uint32_t, handle)
+      BITSET_CLEAR(mask, *handle);
+   util_dynarray_clear(&queue->submit_bos);
+}
+
+/* Called with dev->live_bos.lock held. */
+static void
+panvk_queue_refresh_live_bos_locked(struct panvk_gpu_queue *queue)
+{
+   struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
+
+   simple_mtx_assert_locked(&dev->live_bos.lock);
+
+   if (queue->live_bos_gen != dev->live_bos.gen) {
+      util_dynarray_clear(&queue->live_bos);
+
+      util_dynarray_foreach(&dev->live_bos.bos, struct pan_kmod_bo *, bo) {
+         if (!panvk_bo_is_shared(*bo))
+            util_dynarray_append(&queue->live_bos, pan_kmod_bo_handle(*bo));
+      }
+
+      queue->live_bos_gen = dev->live_bos.gen;
+   }
+}
+
 static VkResult
 panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
                          struct panvk_cmd_buffer *cmdbuf,
@@ -300,8 +395,9 @@ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
     * all earlier jobs that list one of its BOs (implicit fences, always
     * "write"), and the descriptor pool, sample position and attachment BOs
     * are shared between batches, so the chain only lists its tiler heap: the next batch that uses that heap then waits
-    * for this batch's fragment job, which reads it. Mappings stay alive
-    * without the list (Vulkan forbids freeing memory the GPU still uses).
+    * for this batch's fragment job, which reads it. That job lists the
+    * batch's BOs and keeps them mapped if the process dies (RP4-54, see
+    * panvk_queue_add_submit_bo()).
     *
     * Only batches with a fragment job do this: that job waits for this chain
     * and runs after earlier fragment jobs (one job slot, in order), so
@@ -595,6 +691,22 @@ panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue, struct vk_queue_subm
       }
    }
 
+   /* LOCAL (Valkyrie, RP4-54): the last batch with jobs lists every BO, see
+    * panvk_queue_add_submit_bo(). */
+   const struct panvk_batch *live_batch = NULL;
+   for (uint32_t j = submit->command_buffer_count; j-- > 0 && !live_batch;) {
+      struct panvk_cmd_buffer *cmdbuf =
+         container_of(submit->command_buffers[j], struct panvk_cmd_buffer, vk);
+
+      list_for_each_entry_rev(struct panvk_batch, batch, &cmdbuf->batches,
+                              node) {
+         if (batch->vtc_jc.first_job || batch->frag_jc.first_job) {
+            live_batch = batch;
+            break;
+         }
+      }
+   }
+
    for (uint32_t j = 0; j < submit->command_buffer_count; ++j) {
       struct panvk_cmd_buffer *cmdbuf =
          container_of(submit->command_buffers[j], struct panvk_cmd_buffer, vk);
@@ -636,15 +748,34 @@ panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue, struct vk_queue_subm
          bos[bo_idx++] = pan_kmod_bo_handle(dev->sample_positions->bo);
          assert(bo_idx == nr_bos);
 
-         /* Merge identical BO entries. */
-         for (unsigned x = 0; x < nr_bos; x++) {
-            for (unsigned y = x + 1; y < nr_bos;) {
-               if (bos[x] == bos[y])
-                  bos[y] = bos[--nr_bos];
-               else
-                  y++;
-            }
+         /* LOCAL (Valkyrie, RP4-54): each once, and every BO of the device
+          * on the submit's last batch and on re-issued batches, see
+          * panvk_queue_add_submit_bo(). The lock is held until the batch is
+          * submitted. A re-issued batch first waits for the GPU
+          * (panvk_queue_submit_batch): do that wait here, without the lock,
+          * so other threads can allocate and free meanwhile; nothing else
+          * submits to queue->sync in between, so the wait there returns at
+          * once. */
+         const bool list_live = batch == live_batch || batch->issued;
+         if (list_live) {
+            if (batch->issued &&
+                pan_kmod_sync_wait(dev->kmod.dev, &queue->sync, 1, INT64_MAX,
+                                   DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL))
+               return vk_queue_set_lost(&queue->vk,
+                                        "syncobj wait failed: %m");
+
+            simple_mtx_lock(&dev->live_bos.lock);
+            panvk_queue_refresh_live_bos_locked(queue);
+            util_dynarray_foreach(&queue->live_bos, uint32_t, handle)
+               panvk_queue_add_submit_bo(queue, *handle);
          }
+
+         for (unsigned i = 0; i < nr_bos; i++)
+            panvk_queue_add_submit_bo(queue, bos[i]);
+
+         uint32_t *submit_bos = queue->submit_bos.data;
+         unsigned nr_submit_bos =
+            util_dynarray_num_elements(&queue->submit_bos, uint32_t);
 
          unsigned nr_in_fences = 0;
          unsigned max_wait_event_syncobjs = util_dynarray_num_elements(
@@ -656,8 +787,12 @@ panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue, struct vk_queue_subm
          panvk_add_wait_event_syncobjs(batch, in_fences, &nr_in_fences);
 
          VkResult result =
-            panvk_queue_submit_batch(queue, cmdbuf, batch, bos, nr_bos,
-                                     in_fences, nr_in_fences, &flush);
+            panvk_queue_submit_batch(queue, cmdbuf, batch, submit_bos,
+                                     nr_submit_bos, in_fences, nr_in_fences,
+                                     &flush);
+         if (list_live)
+            simple_mtx_unlock(&dev->live_bos.lock);
+         panvk_queue_reset_submit_bos(queue);
          if (result != VK_SUCCESS)
             return result;
 
@@ -750,6 +885,10 @@ panvk_per_arch(create_gpu_queue)(struct panvk_device *device,
 
    queue->pending_jobs_fd = -1;
    simple_mtx_init(&queue->pending_jobs_lock, mtx_plain);
+   util_dynarray_init(&queue->live_bos, NULL);
+   util_dynarray_init(&queue->submit_bos, NULL);
+   util_dynarray_init(&queue->live_bo_mask, NULL);
+   queue->live_bos_gen = UINT64_MAX;
    queue->vk.driver_submit = panvk_per_arch(gpu_queue_submit);
    *out_queue = &queue->vk;
    return VK_SUCCESS;
@@ -790,6 +929,9 @@ void panvk_per_arch(destroy_gpu_queue)(struct vk_queue *vk_queue)
    if (queue->pending_jobs_fd >= 0)
       close(queue->pending_jobs_fd);
    simple_mtx_destroy(&queue->pending_jobs_lock);
+   util_dynarray_fini(&queue->live_bos);
+   util_dynarray_fini(&queue->submit_bos);
+   util_dynarray_fini(&queue->live_bo_mask);
    if (queue->jm_ctx) {
       struct drm_panfrost_jm_ctx_destroy ctx_destroy = {
          .handle = queue->jm_ctx,
@@ -813,6 +955,151 @@ panvk_per_arch(gpu_queue_check_status)(struct vk_queue *vk_queue)
       container_of(vk_queue, struct panvk_gpu_queue, vk);
 
    return panvk_queue_poll_job_errors(queue);
+}
+
+/* LOCAL (Valkyrie): vkCmdWaitEvents may wait for an event that the host sets
+ * with vkSetEvent after vkQueueSubmit (outside a render pass). Until then the
+ * event's syncobj has no fence, the kernel can't wait for it
+ * (PANFROST_SUBMIT fails with EINVAL, which was reported as device lost),
+ * and the submit can't block: the thread that is going to set the event may
+ * be this one.
+ *
+ * JM has emulated timeline semaphores, so the runtime queues submits
+ * (VK_QUEUE_SUBMIT_MODE_DEFERRED, or THREADED) and only hands one to
+ * gpu_queue_submit once its timeline waits are ready. So each event has a
+ * timeline semaphore that vkSetEvent signals (panvk_event::host_sem), and a
+ * submit that waits for an event nothing has set yet (no fence, not set by an
+ * earlier command of the same call) also waits for the next value of it.
+ * vkSetEvent signals the syncobj first, then the semaphore, which flushes
+ * the queue. Not when submits are already held on the queue: one of them may
+ * set the event on the GPU, and the host would never set it. */
+VKAPI_ATTR VkResult VKAPI_CALL
+panvk_per_arch(QueueSubmit2)(VkQueue _queue, uint32_t submitCount,
+                             const VkSubmitInfo2 *pSubmits, VkFence _fence)
+{
+   VK_FROM_HANDLE(vk_queue, vk_queue, _queue);
+   struct panvk_device *dev = to_panvk_device(vk_queue->base.device);
+
+   if (vk_queue->queue_family_index != PANVK_QUEUE_FAMILY_GPU ||
+       vk_queue->submit.mode == VK_QUEUE_SUBMIT_MODE_IMMEDIATE)
+      return vk_common_QueueSubmit2(_queue, submitCount, pSubmits, _fence);
+
+   mtx_lock(&vk_queue->submit.mutex);
+   bool held = !list_is_empty(&vk_queue->submit.submits);
+   mtx_unlock(&vk_queue->submit.mutex);
+   if (held)
+      return vk_common_QueueSubmit2(_queue, submitCount, pSubmits, _fence);
+
+   struct util_dynarray set_events, extra;
+   uint32_t extra_end[submitCount];
+
+   util_dynarray_init(&set_events, NULL);
+   util_dynarray_init(&extra, NULL);
+
+   for (uint32_t i = 0; i < submitCount; i++) {
+      for (uint32_t c = 0; c < pSubmits[i].commandBufferInfoCount; c++) {
+         VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf,
+                        pSubmits[i].pCommandBufferInfos[c].commandBuffer);
+
+         list_for_each_entry(struct panvk_batch, batch, &cmdbuf->batches,
+                             node) {
+            util_dynarray_foreach(&batch->event_ops,
+                                  struct panvk_cmd_event_op, op) {
+               struct panvk_event *event = op->event;
+
+               if (op->type == PANVK_EVENT_OP_SET) {
+                  util_dynarray_append(&set_events, event);
+                  continue;
+               }
+
+               bool set_before = false;
+               util_dynarray_foreach(&set_events, struct panvk_event *, ev) {
+                  if (*ev != event)
+                     continue;
+                  /* A reset makes it unset again. */
+                  if (op->type == PANVK_EVENT_OP_RESET)
+                     *ev = NULL;
+                  else
+                     set_before = true;
+               }
+
+               if (op->type != PANVK_EVENT_OP_WAIT || set_before)
+                  continue;
+
+               /* Read before the syncobj, see panvk_per_arch(SetEvent). */
+               uint64_t next_set = p_atomic_read(&event->host_sets) + 1;
+
+               /* Exporting a sync file works when the syncobj has a fence,
+                * signaled or not, and fails (EINVAL) when it has none. A
+                * zero-timeout DRM_IOCTL_SYNCOBJ_WAIT can't tell: it refuses
+                * WAIT_AVAILABLE (timeline waits only) and times out on a
+                * pending fence too. */
+               int fd = -1;
+               if (!pan_kmod_sync_export_file(dev->kmod.dev, event->syncobj,
+                                              &fd)) {
+                  close(fd);
+                  continue;
+               }
+
+               VkSemaphoreSubmitInfo wait = {
+                  .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+                  .semaphore = event->host_sem,
+                  .value = next_set,
+                  .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+               };
+               util_dynarray_append(&extra, wait);
+            }
+         }
+      }
+      extra_end[i] = util_dynarray_num_elements(&extra, VkSemaphoreSubmitInfo);
+   }
+
+   util_dynarray_fini(&set_events);
+
+   if (!util_dynarray_num_elements(&extra, VkSemaphoreSubmitInfo)) {
+      util_dynarray_fini(&extra);
+      return vk_common_QueueSubmit2(_queue, submitCount, pSubmits, _fence);
+   }
+
+   VkSubmitInfo2 submits[submitCount];
+   VkSemaphoreSubmitInfo *waits[submitCount];
+   VkResult result = VK_SUCCESS;
+   const VkSemaphoreSubmitInfo *extra_waits = extra.data;
+
+   for (uint32_t i = 0; i < submitCount; i++) {
+      uint32_t start = i ? extra_end[i - 1] : 0;
+      uint32_t count = extra_end[i] - start;
+      uint32_t old_count = pSubmits[i].waitSemaphoreInfoCount;
+
+      submits[i] = pSubmits[i];
+      waits[i] = NULL;
+      if (!count)
+         continue;
+
+      waits[i] = malloc((old_count + count) * sizeof(*waits[i]));
+      if (!waits[i]) {
+         result = panvk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+         continue;
+      }
+
+      if (old_count) {
+         memcpy(waits[i], pSubmits[i].pWaitSemaphoreInfos,
+                old_count * sizeof(*waits[i]));
+      }
+      memcpy(&waits[i][old_count], &extra_waits[start],
+             count * sizeof(*waits[i]));
+      submits[i].waitSemaphoreInfoCount = old_count + count;
+      submits[i].pWaitSemaphoreInfos = waits[i];
+   }
+
+   if (result == VK_SUCCESS)
+      result = vk_common_QueueSubmit2(_queue, submitCount, submits, _fence);
+
+   for (uint32_t i = 0; i < submitCount; i++)
+      free(waits[i]);
+   util_dynarray_fini(&extra);
+
+   return result;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL

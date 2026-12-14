@@ -244,6 +244,12 @@ panvk_AllocateMemory(VkDevice _device,
    vk_memory_budget_add(physical_device->memory.budget, 0,
                         pan_kmod_bo_size(mem->bo));
 
+   /* LOCAL (Valkyrie, RP4-54): JM submits list it, see
+    * panvk_device::live_bos. Not imported memory: listing it would order our
+    * jobs after the other users' (implicit fences). */
+   if (!fd_info)
+      panvk_device_track_bo(device, mem->bo);
+
    *pMem = panvk_device_memory_to_handle(mem);
 
    return VK_SUCCESS;
@@ -278,6 +284,8 @@ panvk_FreeMemory(VkDevice _device, VkDeviceMemory _mem,
 
    vk_memory_budget_sub(physical_device->memory.budget, 0,
                         pan_kmod_bo_size(mem->bo));
+
+   panvk_device_untrack_bo(device, mem->bo);
 
    if (device->debug.decode_ctx) {
       pandecode_inject_free(device->debug.decode_ctx, mem->addr.dev,
@@ -469,6 +477,9 @@ panvk_GetMemoryFdKHR(VkDevice _device, const VkMemoryGetFdInfoKHR *pGetFdInfo,
    int prime_fd = pan_kmod_bo_export(memory->bo);
    if (prime_fd < 0)
       return panvk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+
+   /* LOCAL (Valkyrie, RP4-54): shared now, JM submits stop listing it. */
+   panvk_device_live_bos_changed(device);
 
    *pFd = prime_fd;
    return VK_SUCCESS;

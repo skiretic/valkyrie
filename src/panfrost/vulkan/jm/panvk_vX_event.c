@@ -7,7 +7,10 @@
 #include "panvk_entrypoints.h"
 #include "panvk_event.h"
 
+#include "vk_common_entrypoints.h"
 #include "vk_log.h"
+
+#include "util/u_atomic.h"
 
 VKAPI_ATTR VkResult VKAPI_CALL
 panvk_per_arch(CreateEvent)(VkDevice _device,
@@ -31,6 +34,25 @@ panvk_per_arch(CreateEvent)(VkDevice _device,
       return panvk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
    event->syncobj = create.handle;
+
+   /* LOCAL (Valkyrie): see panvk_event::host_sem. */
+   const VkSemaphoreTypeCreateInfo sem_type = {
+      .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+      .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE,
+   };
+   const VkSemaphoreCreateInfo sem_info = {
+      .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+      .pNext = &sem_type,
+   };
+   VkResult result =
+      vk_common_CreateSemaphore(_device, &sem_info, NULL, &event->host_sem);
+   if (result != VK_SUCCESS) {
+      struct drm_syncobj_destroy destroy = {.handle = event->syncobj};
+      pan_kmod_ioctl(device->drm_fd, DRM_IOCTL_SYNCOBJ_DESTROY, &destroy);
+      vk_object_free(&device->vk, pAllocator, event);
+      return result;
+   }
+
    *pEvent = panvk_event_to_handle(event);
 
    return VK_SUCCESS;
@@ -48,6 +70,7 @@ panvk_per_arch(DestroyEvent)(VkDevice _device, VkEvent _event,
 
    struct drm_syncobj_destroy destroy = {.handle = event->syncobj};
    pan_kmod_ioctl(device->drm_fd, DRM_IOCTL_SYNCOBJ_DESTROY, &destroy);
+   vk_common_DestroySemaphore(_device, event->host_sem, NULL);
 
    vk_object_free(&device->vk, pAllocator, event);
 }
@@ -99,7 +122,15 @@ panvk_per_arch(SetEvent)(VkDevice _device, VkEvent _event)
    if (pan_kmod_ioctl(device->drm_fd, DRM_IOCTL_SYNCOBJ_SIGNAL, &objs))
       return VK_ERROR_DEVICE_LOST;
 
-   return VK_SUCCESS;
+   /* LOCAL (Valkyrie): after the syncobj, so a submit that saw no fence waits
+    * for this value or an earlier one; this releases it (see
+    * panvk_per_arch(QueueSubmit2)). */
+   const VkSemaphoreSignalInfo signal = {
+      .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO,
+      .semaphore = event->host_sem,
+      .value = p_atomic_inc_return(&event->host_sets),
+   };
+   return vk_common_SignalSemaphore(_device, &signal);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
