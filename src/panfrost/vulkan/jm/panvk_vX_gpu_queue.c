@@ -717,6 +717,9 @@ panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue, struct vk_queue_subm
 
       list_for_each_entry(struct panvk_batch, batch, &cmdbuf->batches, node) {
          const bool list_live = batch == live_batch || batch->issued;
+         /* PANVK_DEBUG=no_live_bos: measurement only (what the RP4-54 list
+          * costs); brings back the kill-mid-frame GPU faults. */
+         const bool add_live = list_live && !PANVK_DEBUG(NO_LIVE_BOS);
 
          /* LOCAL (Valkyrie, valkyrie-perf): short BO lists.
           *
@@ -808,10 +811,12 @@ panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue, struct vk_queue_subm
                VALK_STAT_ADD(reissue_wait_ns, os_time_get_nano() - w0);
             }
 
-            simple_mtx_lock(&dev->live_bos.lock);
-            panvk_queue_refresh_live_bos_locked(queue);
-            util_dynarray_foreach(&queue->live_bos, uint32_t, handle)
-               panvk_queue_add_submit_bo(queue, *handle);
+            if (add_live) {
+               simple_mtx_lock(&dev->live_bos.lock);
+               panvk_queue_refresh_live_bos_locked(queue);
+               util_dynarray_foreach(&queue->live_bos, uint32_t, handle)
+                  panvk_queue_add_submit_bo(queue, *handle);
+            }
          }
 
          for (unsigned i = 0; i < nr_bos; i++)
@@ -836,7 +841,7 @@ panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue, struct vk_queue_subm
             panvk_queue_submit_batch(queue, cmdbuf, batch, submit_bos,
                                      nr_submit_bos, in_fences, nr_in_fences,
                                      &flush);
-         if (list_live)
+         if (add_live)
             simple_mtx_unlock(&dev->live_bos.lock);
          panvk_queue_reset_submit_bos(queue);
          if (result != VK_SUCCESS)

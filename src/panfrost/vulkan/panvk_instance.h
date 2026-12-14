@@ -41,6 +41,7 @@ enum panvk_debug_flags {
    PANVK_DEBUG_FLUSH_EVERY_JOB = 1 << 23,
    PANVK_DEBUG_NO_LAZY_VS_DEP = 1 << 24,
    PANVK_DEBUG_FULL_BO_LISTS = 1 << 25,
+   PANVK_DEBUG_NO_LIVE_BOS = 1 << 26,
 };
 
 extern uint64_t panvk_debug;

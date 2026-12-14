@@ -64,6 +64,7 @@ static const struct debug_control panvk_debug_options[] = {
    {"flush_every_job", PANVK_DEBUG_FLUSH_EVERY_JOB},
    {"no_lazy_vs_dep", PANVK_DEBUG_NO_LAZY_VS_DEP},
    {"full_bo_lists", PANVK_DEBUG_FULL_BO_LISTS},
+   {"no_live_bos", PANVK_DEBUG_NO_LIVE_BOS},
    {NULL, 0},
 };
 
