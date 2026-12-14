@@ -1462,7 +1462,9 @@ panvk_per_arch(get_physical_device_properties)(
             "Valkyrie " VALKYRIE_VERSION ", Mesa " PACKAGE_VERSION MESA_GIT_SHA1);
 
    if (PAN_ARCH == 9 || instance->drirc.misc.enable_gs_xfb) {
-      properties->maxGeometryShaderInvocations = 32;
+      /* LOCAL (Valkyrie, RP4-71 M2): libpoly turns GS instancing into a
+       * loop inside the shader, so v9 is not limited to the minimum 32. */
+      properties->maxGeometryShaderInvocations = PAN_ARCH == 9 ? 127 : 32;
       /* These are the same as maxVertexOutputComponents. GS outputs
        * components is only limited by the HW VS limit. GS input is limited by
        * the SW VS limit.
