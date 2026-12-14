@@ -320,7 +320,7 @@ panvk_per_arch(get_physical_device_features)(
       .sampleRateShading = true,
       .dualSrcBlend = true,
       .logicOp = true,
-      .multiDrawIndirect = PAN_ARCH >= 10,
+      .multiDrawIndirect = PAN_ARCH >= 9, /* v9: CPU loop (RP4-71 M2) */
       .drawIndirectFirstInstance = true,
       .depthClamp = true,
       .depthBiasClamp = true,
@@ -383,7 +383,7 @@ panvk_per_arch(get_physical_device_features)(
       .storagePushConstant16 = true,
       .storageInputOutput16 = true,
       .multiview = PAN_ARCH >= 9,
-      .multiviewGeometryShader = false,
+      .multiviewGeometryShader = PAN_ARCH == 9, /* RP4-71 M2 */
       .multiviewTessellationShader = false,
       .variablePointersStorageBuffer = true,
       .variablePointers = true,
@@ -1006,7 +1006,7 @@ panvk_per_arch(get_physical_device_properties)(
       .mipmapPrecisionBits = 8,
       /* Software limit. */
       .maxDrawIndexedIndexValue = UINT32_MAX,
-      .maxDrawIndirectCount = PAN_ARCH >= 10 ? UINT32_MAX : 1,
+      .maxDrawIndirectCount = PAN_ARCH >= 9 ? UINT32_MAX : 1,
       .maxSamplerLodBias = (float)INT16_MAX / 256.0f,
       .maxSamplerAnisotropy = 16,
       .maxViewports = 1,
