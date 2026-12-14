@@ -346,6 +346,30 @@ panlib_draw_index_range_helper(global VkDrawIndexedIndirectCommand *cmd,
    }
 }
 
+/* LOCAL (Valkyrie, RP4-71): drawIndirectCount on the v9 job manager, as
+ * Asahi's libagx_predicate_indirect: copy the max_draw_count commands of an
+ * indirect draw into a packed buffer and zero the ones at or past the count
+ * (vertex/index count and instance count 0 = an empty draw). The CPU then
+ * issues max_draw_count indirect draws from the copy. */
+KERNEL(32)
+panlib_jm_predicate_indirect(global uint32_t *out, constant uint32_t *in,
+                             constant uint32_t *draw_count,
+                             uint32_t max_draw_count, uint32_t stride_el,
+                             uint32_t indexed__2)
+{
+   const uint32_t draw = cl_global_id.x;
+   if (draw >= max_draw_count)
+      return;
+
+   const uint32_t words = indexed__2 ? 5 : 4;
+   const bool enabled = draw < *draw_count;
+   out += draw * words;
+   in += draw * stride_el;
+
+   for (uint32_t i = 0; i < words; ++i)
+      out[i] = enabled ? in[i] : 0;
+}
+
 #elif PAN_ARCH < 9
 
 struct panlib_draw_info {

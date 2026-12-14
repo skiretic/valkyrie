@@ -3520,8 +3520,8 @@ jm_draw_gs_indirect(struct panvk_cmd_buffer *cmdbuf,
       return;
    }
 
-   /* panvk_cmd_draw_indirect() splits multi-draws; there is no indirect
-    * count on v9 (drawIndirectCount is not advertised). */
+   /* panvk_cmd_draw_indirect() splits multi-draws and applies the indirect
+    * count (jm_predicate_indirect()). */
    assert(draw->info.indirect.draw_count <= 1 &&
           !draw->info.indirect.count_buffer_dev_addr);
 
@@ -3745,6 +3745,51 @@ jm_draw_gs_indirect(struct panvk_cmd_buffer *cmdbuf,
 }
 #endif
 
+#if PAN_ARCH == 9
+/* LOCAL (Valkyrie, RP4-71): drawIndirectCount. Copy the maxDrawCount
+ * commands into a packed buffer, with the ones at or past the GPU-side count
+ * zeroed (panlib_jm_predicate_indirect, as Asahi's libagx_predicate_indirect),
+ * then a NULL barrier job: jobs start in chain order, so every job of the
+ * draws that follow starts after the copy completed. Returns the copy, or 0
+ * on allocation failure. */
+static uint64_t
+jm_predicate_indirect(struct panvk_cmd_buffer *cmdbuf,
+                      const struct panvk_draw_data *draw, uint32_t *stride)
+{
+   const bool indexed = draw->info.index.index_size != 0;
+   const uint32_t words = indexed ? 5 : 4;
+   const uint32_t max_draw_count = draw->info.indirect.draw_count;
+
+   struct pan_ptr out = panvk_cmd_alloc_dev_mem(
+      cmdbuf, desc, (size_t)max_draw_count * words * sizeof(uint32_t), 4);
+   if (!out.gpu)
+      return 0;
+
+   const struct panlib_jm_predicate_indirect_args args = {
+      .out = out.gpu,
+      .in = draw->info.indirect.buffer_dev_addr,
+      .draw_count = draw->info.indirect.count_buffer_dev_addr,
+      .max_draw_count = max_draw_count,
+      .stride_el = draw->info.indirect.stride / 4,
+   };
+   struct panvk_precomp_ctx precomp_ctx = panvk_per_arch(precomp_cs)(cmdbuf);
+   panlib_jm_predicate_indirect_struct(
+      &precomp_ctx, panlib_1d(DIV_ROUND_UP(max_draw_count, 32)),
+      PANLIB_BARRIER_NONE, args, indexed);
+
+   struct panvk_batch *batch = cmdbuf->cur_batch;
+   struct pan_ptr ptr = panvk_cmd_alloc_desc(cmdbuf, JOB_HEADER);
+   if (!ptr.gpu)
+      return 0;
+   util_dynarray_append(&batch->jobs, ptr.cpu);
+   pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_NULL, true, false, 0, 0, &ptr,
+                  false);
+
+   *stride = words * sizeof(uint32_t);
+   return out.gpu;
+}
+#endif
+
 static void
 panvk_cmd_draw_indirect(struct panvk_cmd_buffer *cmdbuf,
                         struct panvk_draw_data *draw)
@@ -3752,13 +3797,21 @@ panvk_cmd_draw_indirect(struct panvk_cmd_buffer *cmdbuf,
 #if PAN_ARCH == 9
    jm_merge_before_draw(cmdbuf);
 
+   uint64_t cmds = draw->info.indirect.buffer_dev_addr;
+   uint32_t stride = draw->info.indirect.stride;
+   if (draw->info.indirect.count_buffer_dev_addr) {
+      cmds = jm_predicate_indirect(cmdbuf, draw, &stride);
+      if (!cmds)
+         return;
+   }
+
    /* LOCAL (Valkyrie, RP4-71 M2): multiDrawIndirect on v9 = one indirect
     * draw per command, in order (each patches its own MALLOC_VERTEX job). */
    const uint32_t draw_count = MAX2(draw->info.indirect.draw_count, 1);
    for (uint32_t i = 0; i < draw_count; i++) {
       struct panvk_draw_data one = *draw;
-      one.info.indirect.buffer_dev_addr +=
-         (uint64_t)i * draw->info.indirect.stride;
+      one.info.indirect.buffer_dev_addr = cmds + (uint64_t)i * stride;
+      one.info.indirect.count_buffer_dev_addr = 0;
       one.info.indirect.draw_count = 1;
 
       if (cmdbuf->state.gfx.sysvals.vs.draw_id != i) {
@@ -4340,6 +4393,69 @@ panvk_per_arch(CmdDrawIndexedIndirect)(VkCommandBuffer commandBuffer,
 
    panvk_cmd_draw_indirect(cmdbuf, &draw);
 }
+
+#if PAN_ARCH == 9
+/* LOCAL (Valkyrie, RP4-71): drawIndirectCount, see jm_predicate_indirect(). */
+VKAPI_ATTR void VKAPI_CALL
+panvk_per_arch(CmdDrawIndirectCount)(VkCommandBuffer commandBuffer,
+                                     VkBuffer _buffer, VkDeviceSize offset,
+                                     VkBuffer countBuffer,
+                                     VkDeviceSize countBufferOffset,
+                                     uint32_t maxDrawCount, uint32_t stride)
+{
+   VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+   VK_FROM_HANDLE(panvk_buffer, buffer, _buffer);
+   VK_FROM_HANDLE(panvk_buffer, count_buffer, countBuffer);
+
+   if (maxDrawCount == 0)
+      return;
+
+   struct panvk_draw_data draw = {
+      .info = {
+         .indirect.buffer_dev_addr = panvk_buffer_gpu_ptr(buffer, offset),
+         .indirect.count_buffer_dev_addr =
+            panvk_buffer_gpu_ptr(count_buffer, countBufferOffset),
+         .indirect.draw_count = maxDrawCount,
+         .indirect.stride = stride,
+         .prim = panvk_get_client_prim(cmdbuf),
+      },
+   };
+
+   panvk_cmd_draw_indirect(cmdbuf, &draw);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+panvk_per_arch(CmdDrawIndexedIndirectCount)(VkCommandBuffer commandBuffer,
+                                            VkBuffer _buffer,
+                                            VkDeviceSize offset,
+                                            VkBuffer countBuffer,
+                                            VkDeviceSize countBufferOffset,
+                                            uint32_t maxDrawCount,
+                                            uint32_t stride)
+{
+   VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+   VK_FROM_HANDLE(panvk_buffer, buffer, _buffer);
+   VK_FROM_HANDLE(panvk_buffer, count_buffer, countBuffer);
+
+   /* Null index buffer: the draw must be empty, see CmdDrawIndexedIndirect. */
+   if (maxDrawCount == 0 || cmdbuf->state.gfx.ib.size == 0)
+      return;
+
+   struct panvk_draw_data draw = {
+      .info = {
+         .index = panvk_draw_info_index(cmdbuf, 0),
+         .indirect.buffer_dev_addr = panvk_buffer_gpu_ptr(buffer, offset),
+         .indirect.count_buffer_dev_addr =
+            panvk_buffer_gpu_ptr(count_buffer, countBufferOffset),
+         .indirect.draw_count = maxDrawCount,
+         .indirect.stride = stride,
+         .prim = panvk_get_client_prim(cmdbuf),
+      },
+   };
+
+   panvk_cmd_draw_indirect(cmdbuf, &draw);
+}
+#endif
 
 VKAPI_ATTR void VKAPI_CALL
 panvk_per_arch(CmdBeginRendering)(VkCommandBuffer commandBuffer,
