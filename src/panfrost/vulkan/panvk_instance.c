@@ -65,6 +65,7 @@ static const struct debug_control panvk_debug_options[] = {
    {"no_lazy_vs_dep", PANVK_DEBUG_NO_LAZY_VS_DEP},
    {"full_bo_lists", PANVK_DEBUG_FULL_BO_LISTS},
    {"no_live_bos", PANVK_DEBUG_NO_LIVE_BOS},
+   {"zs_preload_early", PANVK_DEBUG_ZS_PRELOAD_EARLY},
    {NULL, 0},
 };
 

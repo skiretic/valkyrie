@@ -7,6 +7,7 @@
 
 #include "panvk_cmd_alloc.h"
 #include "panvk_image_view.h"
+#include "panvk_instance.h"
 #include "panvk_meta.h"
 #include "panvk_shader.h"
 
@@ -840,7 +841,22 @@ cmd_preload_zs_attachments(struct panvk_cmd_buffer *cmdbuf,
 #if PAN_ARCH >= 13
    fs->modes[dcd_idx] = MALI_PRE_POST_FRAME_SHADER_MODE_PREPASS_ALWAYS;
 #elif PAN_ARCH >= 9
-   fs->modes[dcd_idx] = MALI_PRE_POST_FRAME_SHADER_MODE_EARLY_ZS_ALWAYS;
+   /* LOCAL (Valkyrie, valkyrie-perf2): on v9 (JM), preload ZS only in tiles
+    * that have primitives, like the colour preload. EARLY_ZS_ALWAYS reads the
+    * ZS of every tile of the render area, also where nothing is drawn and
+    * nothing is written back (clean tile writes off). Cemu ends a LOAD/STORE
+    * pass after almost every draw, so a full-screen pass with one small draw
+    * read the whole depth buffer. Tiles that need the data anyway (always
+    * loads, clean tile writes, CRC) get ALWAYS: here or in
+    * pan_fix_frame_shader_mode(). PANVK_DEBUG=zs_preload_early restores
+    * EARLY_ZS_ALWAYS. */
+   if (PAN_ARCH == 9 && !PANVK_DEBUG(ZS_PRELOAD_EARLY)) {
+      fs->modes[dcd_idx] = always_load(load, &key)
+                           ? MALI_PRE_POST_FRAME_SHADER_MODE_EARLY_ZS_ALWAYS
+                           : MALI_PRE_POST_FRAME_SHADER_MODE_INTERSECT;
+   } else {
+      fs->modes[dcd_idx] = MALI_PRE_POST_FRAME_SHADER_MODE_EARLY_ZS_ALWAYS;
+   }
 #else
    /* We could use INTERSECT on Bifrost v7 too, but EARLY_ZS_ALWAYS has the
     * advantage of reloading the ZS tile buffer one or more tiles ahead,
