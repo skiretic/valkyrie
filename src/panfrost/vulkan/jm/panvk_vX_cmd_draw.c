@@ -2894,8 +2894,12 @@ jm_merge_draw_hazard(struct panvk_cmd_buffer *cmdbuf, uint32_t written)
       if (!set || !set->desc_count)
          continue;
 
-      if (!set->descs.host || (set->layout->flags &
-           VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT)) {
+      /* Push sets have no layout once written, and are never updated
+       * after bind. */
+      bool push = set == desc_state->push_sets[s];
+      if (!set->descs.host || (!push && !set->layout) ||
+          (set->layout && (set->layout->flags &
+           VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT))) {
          hazard = true;
          break;
       }
@@ -2983,8 +2987,12 @@ jm_merge_track_fs_reads(struct panvk_cmd_buffer *cmdbuf)
       if (!set)
          continue;
 
-      if (!set->descs.host || (set->layout->flags &
-           VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT)) {
+      /* Push sets have no layout once written, and are never updated
+       * after bind. */
+      bool push = set == desc_state->push_sets[s];
+      if (!set->descs.host || (!push && !set->layout) ||
+          (set->layout && (set->layout->flags &
+           VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT))) {
          m->fs_unknown = true;
          break;
       }
