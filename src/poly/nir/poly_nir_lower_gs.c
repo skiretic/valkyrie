@@ -536,6 +536,10 @@ struct lower_gs_rast_state {
    bool points;
 
    nir_variable *output_strip_length, *output_strip_base, *id_in_strip;
+
+   /* LOCAL (Valkyrie, RP4-71): true once this lane's output vertex was
+    * emitted (on its stream). */
+   nir_variable *emitted;
 };
 
 static void
@@ -556,6 +560,9 @@ select_rast_output(nir_builder *b, nir_intrinsic_instr *intr,
       nir_store_var(b, state->outputs[slot].selected_var, value,
                     nir_component_mask(value->num_components));
    }
+
+   nir_store_var(b, state->emitted,
+                 nir_ior(b, nir_load_var(b, state->emitted), us), 0x1);
 }
 
 static bool
@@ -719,7 +726,9 @@ create_gs_rast_shader(const nir_shader *gs, const struct lower_gs_state *state)
       .output_strip_length = nir_local_variable_create(b->impl, T, NULL),
       .output_strip_base = nir_local_variable_create(b->impl, T, NULL),
       .id_in_strip = nir_local_variable_create(b->impl, T, NULL),
+      .emitted = nir_local_variable_create(b->impl, glsl_bool_type(), NULL),
    };
+   nir_store_var(b, rs.emitted, nir_imm_false(b), 0x1);
 
    raw_vertex_id = nir_udiv_imm(b, raw_vertex_id, stream_multiplier(gs));
 
@@ -801,6 +810,16 @@ create_gs_rast_shader(const nir_shader *gs, const struct lower_gs_state *state)
 
       nir_def *n = nir_imm_int(b, n_);
 
+      /* LOCAL (Valkyrie, RP4-71): Mali IDVS also shades vertex IDs no
+       * index references (groups of 4: padding IDs of the dynamic shape,
+       * vertices the GS did not emit). Only vertices the GS emitted into a
+       * complete primitive capture anything; otherwise copy 0 of such a
+       * lane lands on another primitive's slot. */
+      nir_def *xfb_valid = nir_load_var(b, rs.emitted);
+      if (!rs.points)
+         xfb_valid = nir_iand(b, xfb_valid, nir_uge_imm(b, strip_length, n_));
+      nir_push_if(b, xfb_valid);
+
       for (unsigned p_ = 0; p_ < n_; ++p_) {
          nir_def *p = nir_imm_int(b, p_);
          nir_push_if(b, poly_xfb_vertex_copy_in_strip(b, n, id_in_strip,
@@ -858,6 +877,8 @@ create_gs_rast_shader(const nir_shader *gs, const struct lower_gs_state *state)
          }
          nir_pop_if(b, NULL);
       }
+
+      nir_pop_if(b, NULL);
    }
 
    /* Forward each selected output to the rasterizer */
