@@ -5045,6 +5045,11 @@ panvk_per_arch(CmdDrawIndirectByteCountEXT)(
       PANLIB_BARRIER_NONE, args);
    batch->jm_xfb_last_job = batch->vtc_jc.job_index;
 
+   /* Pipeline statistics of the generated command (a barrier job after the
+    * kernel). */
+   jm_draw_stats(cmdbuf, cmd.gpu, 1, sizeof(VkDrawIndirectCommand),
+                 draw.info.prim);
+
    draw.info.indirect.buffer_dev_addr = cmd.gpu;
    draw.jm_first_dep = batch->vtc_jc.job_index;
    draw.jm_first_dep_batch = batch;
