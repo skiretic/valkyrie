@@ -202,6 +202,8 @@ panvk_per_arch(get_physical_device_extensions)(
          device->kmod.dev->props.gpu_can_query_timestamp,
 #endif
       .EXT_private_data = true,
+      /* LOCAL (Valkyrie, RP4-71) */
+      .EXT_primitives_generated_query = PAN_ARCH == 9 && PANVK_DEBUG(PGQ),
       .EXT_primitive_topology_list_restart = true,
       .EXT_provoking_vertex = true,
       .EXT_queue_family_foreign = true,
@@ -628,6 +630,13 @@ panvk_per_arch(get_physical_device_features)(
 
       /* VK_EXT_image_view_min_lod */
       .minLod = true,
+
+      /* VK_EXT_primitives_generated_query (LOCAL, Valkyrie RP4-71) */
+      .primitivesGeneratedQuery = PAN_ARCH == 9 && PANVK_DEBUG(PGQ),
+      .primitivesGeneratedQueryWithRasterizerDiscard =
+         PAN_ARCH == 9 && PANVK_DEBUG(PGQ),
+      .primitivesGeneratedQueryWithNonZeroStreams =
+         PAN_ARCH == 9 && PANVK_DEBUG(PGQ),
 
       /* VK_EXT_primitive_topology_list_restart */
       .primitiveTopologyListRestart = true,

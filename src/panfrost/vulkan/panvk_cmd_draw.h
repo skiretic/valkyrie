@@ -235,6 +235,14 @@ struct panvk_cmd_graphics_state {
       uint64_t query[4];
       /* Zeroed scratch words for the counters of an inactive XFB/query. */
       uint64_t scratch;
+      /* PRIMITIVES_GENERATED query report per stream, 0 = none. */
+      uint64_t pgq[4];
+      /* Primitives of the direct draws without a GS since the stream 0
+       * query began, added to its report at End. */
+      uint64_t pgq_direct;
+      /* Per-draw counters of the streams that both kinds of query count,
+       * added to both reports after the pre-GS program. 0 = none. */
+      uint64_t pgq_tmp;
    } xfb;
 #endif
 

@@ -53,6 +53,8 @@ enum panvk_debug_flags {
  * out of the enum (and away from its 32-bit range) so other knobs can be
  * added there without clashing. */
 #define PANVK_DEBUG_XFB (1ull << 40)
+/* LOCAL (Valkyrie, RP4-71): VK_EXT_primitives_generated_query on v9 JM. */
+#define PANVK_DEBUG_PGQ (1ull << 41)
 
 extern uint64_t panvk_debug;
 

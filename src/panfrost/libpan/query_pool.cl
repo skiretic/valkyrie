@@ -138,6 +138,9 @@ panlib_copy_query_result(uint64_t pool_addr, global uint32_t *available_addr,
          vk_write_query(dst, 0, flags, report_addr[0]);
          vk_write_query(dst, 1, flags, report_addr[1]);
          break;
+      case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT:
+         vk_write_query(dst, 0, flags, report_addr[0]);
+         break;
       default:
          UNREACHABLE("Unsupported query type");
          break;

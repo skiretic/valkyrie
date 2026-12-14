@@ -70,6 +70,7 @@ static const struct debug_control panvk_debug_options[] = {
    {"no_copy_fold", PANVK_DEBUG_NO_COPY_FOLD},
    {"no_copy_merge", PANVK_DEBUG_NO_COPY_MERGE},
    {"xfb", PANVK_DEBUG_XFB},
+   {"pgq", PANVK_DEBUG_PGQ},
    {NULL, 0},
 };
 

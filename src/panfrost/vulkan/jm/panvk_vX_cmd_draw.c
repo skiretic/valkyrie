@@ -2117,6 +2117,14 @@ jm_xfb_query_active(const struct panvk_cmd_buffer *cmdbuf)
    return q[0] || q[1] || q[2] || q[3];
 }
 
+static struct panvk_batch *
+jm_xfb_batch(struct panvk_cmd_buffer *cmdbuf)
+{
+   if (!cmdbuf->cur_batch)
+      panvk_per_arch(cmd_open_batch)(cmdbuf);
+   return cmdbuf->cur_batch;
+}
+
 /* 64 zeroed bytes: [0, 16) offsets of unbound/inactive buffers (stay 0, no
  * primitive fits a 0-byte buffer), [32, 40) sink of unused counters. */
 static uint64_t
@@ -2163,10 +2171,86 @@ jm_xfb_bind_gs(struct panvk_cmd_buffer *cmdbuf, enum mesa_prim prim)
 
 /* Does this GS draw run the count/pre-GS programs? */
 static bool
+jm_pgq_active(const struct panvk_cmd_buffer *cmdbuf)
+{
+   const uint64_t *q = cmdbuf->state.gfx.xfb.pgq;
+   return q[0] || q[1] || q[2] || q[3];
+}
+
+static bool
 jm_gs_needs_pre(const struct panvk_cmd_buffer *cmdbuf,
                 const struct panvk_shader *gs)
 {
-   return gs->gs_info.xfb || jm_xfb_query_active(cmdbuf);
+   return gs->gs_info.xfb || jm_xfb_query_active(cmdbuf) ||
+          jm_pgq_active(cmdbuf);
+}
+
+/* VK_EXT_primitives_generated_query for draws without a GS (only stream 0
+ * gets primitives). Direct draws are counted on the CPU and added at End;
+ * indirect draws and direct draws with primitive restart by
+ * panlib_jm_pgq_draws. With a GS (the application's or the passthrough),
+ * libpoly's pre-GS program counts, see jm_xfb_fill_gp(). */
+static void
+jm_pgq_draw(struct panvk_cmd_buffer *cmdbuf, const struct panvk_draw_info *draw)
+{
+   struct panvk_cmd_graphics_state *gfx = &cmdbuf->state.gfx;
+   const uint64_t counter = gfx->xfb.pgq[0];
+
+   if (!counter || gfx->gs.shader)
+      return;
+
+   const uint32_t view_count =
+      gfx->render.view_mask ? util_bitcount(gfx->render.view_mask) : 1;
+   const bool restart = draw->index.index_size && draw->index.restart_enable;
+
+   if (!draw->indirect.buffer_dev_addr && !restart) {
+      gfx->xfb.pgq_direct +=
+         (uint64_t)u_decomposed_prims_for_vertices(draw->prim,
+                                                   draw->vertex.count) *
+         draw->instance.count * view_count;
+      return;
+   }
+
+   uint64_t cmd = draw->indirect.buffer_dev_addr;
+   uint32_t stride = draw->indirect.stride;
+   if (!cmd) {
+      struct pan_ptr c = panvk_cmd_alloc_dev_mem(
+         cmdbuf, desc, sizeof(VkDrawIndexedIndirectCommand), 16);
+      if (!c.gpu) {
+         vk_command_buffer_set_error(&cmdbuf->vk,
+                                     VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         return;
+      }
+      *(VkDrawIndexedIndirectCommand *)c.cpu = (VkDrawIndexedIndirectCommand){
+         .indexCount = draw->vertex.count,
+         .instanceCount = draw->instance.count,
+         .firstIndex = draw->index.offset / draw->index.index_size,
+      };
+      cmd = c.gpu;
+      stride = 0;
+   }
+
+   struct panvk_batch *batch = jm_xfb_batch(cmdbuf);
+   struct panvk_precomp_ctx precomp_ctx = panvk_per_arch(precomp_cs)(cmdbuf);
+   const struct panlib_jm_pgq_draws_args args = {
+      .counter = counter,
+      .cmd = cmd,
+      .cmd_stride = stride,
+      .max_draw_count = MAX2(draw->indirect.draw_count, 1),
+      .draw_count_buffer = draw->indirect.count_buffer_dev_addr,
+      .index_buffer = draw->index.buffer_dev_addr,
+      .index_buffer_size_el =
+         draw->index.index_size
+            ? draw->index.buffer_size / draw->index.index_size : 0,
+      .index_size = draw->index.index_size,
+      .restart = restart,
+      .view_count = view_count,
+      .prim = draw->prim,
+   };
+   panlib_jm_pgq_draws_struct(
+      &precomp_ctx, panlib_1d_with_jm_deps(1, batch->jm_xfb_last_job, 0),
+      PANLIB_BARRIER_NONE, args);
+   batch->jm_xfb_last_job = batch->vtc_jc.job_index;
 }
 
 static VkResult
@@ -2191,10 +2275,28 @@ jm_xfb_fill_gp(struct panvk_cmd_buffer *cmdbuf,
       }
    }
 
+   /* A stream counted by both an XFB stream query and a primitives
+    * generated query counts into pgq_tmp, see jm_launch_gs_pre(). */
+   cmdbuf->state.gfx.xfb.pgq_tmp = 0;
+   for (unsigned i = 0; i < 4; i++) {
+      if (gfx->xfb.query[i] && gfx->xfb.pgq[i]) {
+         struct pan_ptr t = panvk_cmd_alloc_dev_mem(cmdbuf, desc, 16, 16);
+         if (!t.gpu)
+            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+         memset(t.cpu, 0, 16);
+         cmdbuf->state.gfx.xfb.pgq_tmp = t.gpu;
+         break;
+      }
+   }
+
    for (unsigned i = 0; i < 4; i++) {
       const uint64_t q = gfx->xfb.query[i];
+      const uint64_t pgq = gfx->xfb.pgq[i];
       gp->xfb_prims_generated_counter[i] = q ? q : scratch + 32;
-      gp->prims_generated_counter[i] = q ? q + 8 : scratch + 32;
+      gp->prims_generated_counter[i] =
+         q && pgq ? gfx->xfb.pgq_tmp + i * 4 :
+         q        ? q + 8 :
+         pgq      ? pgq : scratch + 32;
       gp->xfb_overflow[i] = scratch + 32;
    }
    gp->xfb_any_overflow = scratch + 32;
@@ -2459,6 +2561,23 @@ jm_launch_gs_pre(struct panvk_cmd_buffer *cmdbuf, const uint32_t grid[3],
                            batch->jm_xfb_last_job);
    if (!job)
       return false;
+
+   const uint64_t tmp = cmdbuf->state.gfx.xfb.pgq_tmp;
+   if (tmp) {
+      const uint64_t *xq = cmdbuf->state.gfx.xfb.query;
+      const uint64_t *pq = cmdbuf->state.gfx.xfb.pgq;
+      struct panvk_precomp_ctx precomp_ctx = panvk_per_arch(precomp_cs)(cmdbuf);
+      const struct panlib_jm_pgq_accum_args args = {
+         .tmp = tmp,
+         .xfbq0 = xq[0] ? xq[0] + 8 : 0, .xfbq1 = xq[1] ? xq[1] + 8 : 0,
+         .xfbq2 = xq[2] ? xq[2] + 8 : 0, .xfbq3 = xq[3] ? xq[3] + 8 : 0,
+         .pgq0 = pq[0], .pgq1 = pq[1], .pgq2 = pq[2], .pgq3 = pq[3],
+      };
+      panlib_jm_pgq_accum_struct(&precomp_ctx,
+                                 panlib_1d_with_jm_deps(1, job, 0),
+                                 PANLIB_BARRIER_NONE, args);
+      job = batch->vtc_jc.job_index;
+   }
 
    batch->jm_xfb_last_job = job;
    *dep = job;
@@ -3435,6 +3554,9 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
    struct panvk_batch *batch = cmdbuf->cur_batch;
 
 #if PAN_ARCH == 9
+   /* LOCAL (Valkyrie, RP4-71) */
+   jm_pgq_draw(cmdbuf, &draw->info);
+
    unsigned gs_job = 0;
    if (gs) {
       /* GS with a dynamic index buffer allocate from the poly heap. */
@@ -4008,6 +4130,8 @@ panvk_cmd_draw_indirect(struct panvk_cmd_buffer *cmdbuf,
       cmdbuf->state.gfx.sysvals.vs.draw_id = 0;
       gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
    }
+
+   jm_pgq_draw(cmdbuf, &draw->info); /* LOCAL (Valkyrie, RP4-71) */
 #else
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    const struct panvk_shader_variant *vs =
@@ -4598,14 +4722,6 @@ panvk_per_arch(CmdBindTransformFeedbackBuffersEXT)(
    }
 }
 
-static struct panvk_batch *
-jm_xfb_batch(struct panvk_cmd_buffer *cmdbuf)
-{
-   if (!cmdbuf->cur_batch)
-      panvk_per_arch(cmd_open_batch)(cmdbuf);
-   return cmdbuf->cur_batch;
-}
-
 static void
 jm_xfb_counters(VkCommandBuffer commandBuffer, uint32_t firstCounterBuffer,
                 uint32_t counterBufferCount, const VkBuffer *pCounterBuffers,
@@ -4757,6 +4873,8 @@ panvk_per_arch(CmdDrawIndirectByteCountEXT)(
       jm_draw_gs_indirect(cmdbuf, &draw);
    else
       jm_draw_indirect(cmdbuf, &draw, draw.jm_first_dep);
+
+   jm_pgq_draw(cmdbuf, &draw.info);
 }
 #endif
 

@@ -409,6 +409,97 @@ panlib_jm_xfb_byte_count(global VkDrawIndirectCommand *out,
    out->firstVertex = 0;
    out->firstInstance = first_instance;
 }
+
+/* LOCAL (Valkyrie, RP4-71): VK_EXT_primitives_generated_query, draws
+ * without a GS (libpoly's pre-GS program counts the others). Serial: the
+ * counter is a plain read-modify-write, ordered against the other jobs that
+ * touch it through batch->jm_xfb_last_job.
+ *
+ * cmd points at draw_count VkDraw(Indexed)IndirectCommand, stride apart;
+ * draw_count_buffer, if set, caps the count (drawIndirectCount). With
+ * index_size != 0 and restart, the indices are walked, as
+ * panlib_update_prims_generated_query_restart does on v10+.
+ */
+KERNEL(1)
+panlib_jm_pgq_draws(global uint32_t *counter, constant uint32_t *cmd,
+                    uint32_t cmd_stride, uint32_t max_draw_count,
+                    global uint32_t *draw_count_buffer, uint64_t index_buffer,
+                    uint32_t index_buffer_size_el, uint32_t index_size,
+                    uint32_t restart, uint32_t view_count, uint32_t prim)
+{
+   uint32_t draw_count = draw_count_buffer ?
+      min(*draw_count_buffer, max_draw_count) : max_draw_count;
+   uint32_t restart_index =
+      index_size >= 4 ? 0xffffffffu : (1u << (index_size * 8)) - 1;
+   uint32_t total = 0;
+
+   for (uint32_t d = 0; d < draw_count; d++) {
+      constant uint32_t *c =
+         (constant uint32_t *)((uintptr_t)cmd + (uint64_t)d * cmd_stride);
+      uint32_t count = c[0], instances = c[1];
+      uint32_t prims = 0;
+
+      if (index_size && restart) {
+         uint32_t first = c[2];
+         uint32_t end = first + count;
+         if (first > index_buffer_size_el)
+            first = index_buffer_size_el;
+         if (end > index_buffer_size_el || end < first)
+            end = index_buffer_size_el;
+
+         uint32_t seg = 0;
+         for (uint32_t i = first; i < end; i++) {
+            uint32_t idx;
+            if (index_size == 1)
+               idx = ((global uint8_t *)index_buffer)[i];
+            else if (index_size == 2)
+               idx = ((global uint16_t *)index_buffer)[i];
+            else
+               idx = ((global uint32_t *)index_buffer)[i];
+
+            if (idx == restart_index) {
+               prims += u_decomposed_prims_for_vertices(prim, seg);
+               seg = 0;
+            } else {
+               seg++;
+            }
+         }
+         prims += u_decomposed_prims_for_vertices(prim, seg);
+      } else {
+         prims = u_decomposed_prims_for_vertices(prim, count);
+      }
+
+      total += prims * instances;
+   }
+
+   *counter += total * view_count;
+}
+
+KERNEL(1)
+panlib_jm_pgq_add(global uint32_t *counter, uint32_t value)
+{
+   *counter += value;
+}
+
+/* Streams counted by both an XFB stream query and a primitives generated
+ * query: the pre-GS program counted into tmp[i], add it to both. */
+KERNEL(1)
+panlib_jm_pgq_accum(global uint32_t *tmp, global uint32_t *xfbq0,
+                    global uint32_t *xfbq1, global uint32_t *xfbq2,
+                    global uint32_t *xfbq3, global uint32_t *pgq0,
+                    global uint32_t *pgq1, global uint32_t *pgq2,
+                    global uint32_t *pgq3)
+{
+   global uint32_t *x[4] = {xfbq0, xfbq1, xfbq2, xfbq3};
+   global uint32_t *g[4] = {pgq0, pgq1, pgq2, pgq3};
+
+   for (uint32_t i = 0; i < 4; i++) {
+      if (x[i] && g[i]) {
+         *x[i] += tmp[i];
+         *g[i] += tmp[i];
+      }
+   }
+}
 #elif PAN_ARCH < 9
 
 struct panlib_draw_info {

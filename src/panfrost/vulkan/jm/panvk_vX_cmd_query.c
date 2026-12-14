@@ -182,7 +182,8 @@ panvk_per_arch(CmdBeginQueryIndexedEXT)(VkCommandBuffer commandBuffer,
    const uint32_t n_views = query_view_count(cmd);
 
    assert(index == 0 ||
-          pool->vk.query_type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT);
+          pool->vk.query_type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT ||
+          pool->vk.query_type == VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT);
 
    bool had_batch;
    struct panvk_batch *batch = open_batch(cmd, &had_batch);
@@ -229,6 +230,19 @@ panvk_per_arch(CmdBeginQueryIndexedEXT)(VkCommandBuffer commandBuffer,
       cmd->state.gfx.xfb.query[index] = report_addr;
       break;
    }
+   /* LOCAL (Valkyrie, RP4-71): counted by libpoly's pre-GS program (draws
+    * with a GS), panlib_jm_pgq_draws, or on the CPU (direct draws without
+    * a GS, added at End). See jm_pgq_draw(). */
+   case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT: {
+      assert(index < 4);
+      panvk_emit_write_job(cmd, batch, MALI_WRITE_VALUE_TYPE_IMMEDIATE_64,
+                           report_addr, 0);
+      batch->jm_xfb_last_job = batch->vtc_jc.job_index;
+      cmd->state.gfx.xfb.pgq[index] = report_addr;
+      if (index == 0)
+         cmd->state.gfx.xfb.pgq_direct = 0;
+      break;
+   }
 #endif
    default:
       UNREACHABLE("Unsupported query type");
@@ -249,7 +263,8 @@ panvk_per_arch(CmdEndQueryIndexedEXT)(VkCommandBuffer commandBuffer,
    const uint32_t n_views = query_view_count(cmd);
 
    assert(index == 0 ||
-          pool->vk.query_type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT);
+          pool->vk.query_type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT ||
+          pool->vk.query_type == VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT);
 
    bool end_sync = cmd->cur_batch != NULL;
 
@@ -272,6 +287,25 @@ panvk_per_arch(CmdEndQueryIndexedEXT)(VkCommandBuffer commandBuffer,
    case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT:
       cmd->state.gfx.xfb.query[index] = 0;
       break;
+   case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT: {
+      cmd->state.gfx.xfb.pgq[index] = 0;
+      const uint64_t direct = index == 0 ? cmd->state.gfx.xfb.pgq_direct : 0;
+      if (direct) {
+         struct panvk_precomp_ctx precomp_ctx =
+            panvk_per_arch(precomp_cs)(cmd);
+         const struct panlib_jm_pgq_add_args args = {
+            .counter = panvk_query_report_dev_addr(pool, query),
+            .value = (uint32_t)direct,
+         };
+         panlib_jm_pgq_add_struct(
+            &precomp_ctx, panlib_1d_with_jm_deps(1, batch->jm_xfb_last_job, 0),
+            PANLIB_BARRIER_NONE, args);
+         batch->jm_xfb_last_job = batch->vtc_jc.job_index;
+      }
+      if (index == 0)
+         cmd->state.gfx.xfb.pgq_direct = 0;
+      break;
+   }
 #endif
    default:
       UNREACHABLE("Unsupported query type");
