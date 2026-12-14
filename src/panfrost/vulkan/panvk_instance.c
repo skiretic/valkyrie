@@ -15,6 +15,10 @@
 #include "util/mesa-blake3.h"
 #include "util/os_misc.h"
 #include "util/u_call_once.h"
+#include "util/os_time.h"
+#include "util/simple_mtx.h"
+#include <inttypes.h>
+#include <stdio.h>
 
 #include "vk_alloc.h"
 #include "vk_log.h"
@@ -64,11 +68,56 @@ static const struct debug_control panvk_debug_options[] = {
 
 uint64_t panvk_debug;
 
+bool panvk_valk_stats_on;
+struct panvk_valk_stats panvk_valk_stats;
+
+/* Called after each vkQueueSubmit when VALK_STATS is set: prints the
+ * counters' change since the last line, at most once per second. */
+void
+panvk_valk_stats_print(void)
+{
+   static simple_mtx_t mtx = SIMPLE_MTX_INITIALIZER;
+   static struct panvk_valk_stats prev;
+   static int64_t t0, last;
+   int64_t now = os_time_get_nano();
+
+   simple_mtx_lock(&mtx);
+   if (!t0)
+      t0 = last = now;
+   if (now - last >= 1000000000ll) {
+      struct panvk_valk_stats c, d;
+      uint64_t *pc = (uint64_t *)&c, *pd = (uint64_t *)&d;
+      const uint64_t *ps = (const uint64_t *)&panvk_valk_stats,
+                     *pp = (const uint64_t *)&prev;
+
+      for (unsigned i = 0; i < sizeof(c) / sizeof(uint64_t); i++) {
+         pc[i] = __atomic_load_n(&ps[i], __ATOMIC_RELAXED);
+         pd[i] = pc[i] - pp[i];
+      }
+
+      fprintf(stderr,
+              "valk-stats t=%.1f dt=%.2f submits=%" PRIu64 " batches=%" PRIu64
+              " vtc=%" PRIu64 " frag=%" PRIu64 " bos/batch=%.1f reissued=%" PRIu64
+              " reissue_wait_ms=%.1f submit_ms=%.1f barriers=%" PRIu64
+              " rp_splits=%" PRIu64 " dep_now=%" PRIu64 " dep_lazy=%" PRIu64
+              " lazy_resolved=%" PRIu64 "\n",
+              (now - t0) / 1e9, (now - last) / 1e9, d.submits, d.batches,
+              d.vtc_jobs, d.frag_jobs,
+              d.batches ? (double)d.bos / d.batches : 0.0, d.reissued,
+              d.reissue_wait_ns / 1e6, d.submit_ns / 1e6, d.barriers,
+              d.barrier_rp_splits, d.dep_now, d.dep_lazy, d.dep_lazy_resolved);
+      prev = c;
+      last = now;
+   }
+   simple_mtx_unlock(&mtx);
+}
+
 static void
 panvk_debug_init_once(void)
 {
    panvk_debug =
       parse_debug_string(os_get_option("PANVK_DEBUG"), panvk_debug_options);
+   panvk_valk_stats_on = os_get_option("VALK_STATS") != NULL;
 }
 
 static void

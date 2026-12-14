@@ -34,6 +34,7 @@
 
 #include "util/bitset.h"
 #include "util/libsync.h"
+#include "util/os_time.h"
 
 /* LOCAL (Valkyrie, RP4-59): job bits of the rp4pro kernel's panfrost, not in
  * the upstream uAPI header (see panvk_vX_device.c). */
@@ -468,6 +469,7 @@ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
       ret = pan_kmod_ioctl(dev->drm_fd, DRM_IOCTL_PANFROST_SUBMIT, &submit);
       if (ret)
          return vk_queue_set_lost(&queue->vk, "PANFROST_SUBMIT failed: %m");
+      VALK_STAT_ADD(vtc_jobs, 1);
 
       VkResult result = panvk_queue_track_job(queue);
       if (result != VK_SUCCESS)
@@ -519,6 +521,7 @@ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
       ret = pan_kmod_ioctl(dev->drm_fd, DRM_IOCTL_PANFROST_SUBMIT, &submit);
       if (ret)
          return vk_queue_set_lost(&queue->vk, "PANFROST_SUBMIT failed: %m");
+      VALK_STAT_ADD(frag_jobs, 1);
 
 #if PAN_ARCH == 9
       /* Every fragment job enters the ring, see vtc_indep above. */
@@ -654,6 +657,7 @@ panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue, struct vk_queue_subm
 {
    struct panvk_gpu_queue *queue = container_of(vk_queue, struct panvk_gpu_queue, vk);
    struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
+   const int64_t stats_t0 = unlikely(panvk_valk_stats_on) ? os_time_get_nano() : 0;
 
    unsigned nr_semaphores = submit->wait_count + 1;
    uint32_t semaphores[nr_semaphores];
@@ -762,11 +766,18 @@ panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue, struct vk_queue_subm
           * once. */
          const bool list_live = batch == live_batch || batch->issued;
          if (list_live) {
+            const int64_t w0 = unlikely(panvk_valk_stats_on) && batch->issued
+                                  ? os_time_get_nano()
+                                  : 0;
             if (batch->issued &&
                 pan_kmod_sync_wait(dev->kmod.dev, &queue->sync, 1, INT64_MAX,
                                    DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL))
                return vk_queue_set_lost(&queue->vk,
                                         "syncobj wait failed: %m");
+            if (w0) {
+               VALK_STAT_ADD(reissued, 1);
+               VALK_STAT_ADD(reissue_wait_ns, os_time_get_nano() - w0);
+            }
 
             simple_mtx_lock(&dev->live_bos.lock);
             panvk_queue_refresh_live_bos_locked(queue);
@@ -780,6 +791,8 @@ panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue, struct vk_queue_subm
          uint32_t *submit_bos = queue->submit_bos.data;
          unsigned nr_submit_bos =
             util_dynarray_num_elements(&queue->submit_bos, uint32_t);
+         VALK_STAT_ADD(batches, 1);
+         VALK_STAT_ADD(bos, nr_submit_bos);
 
          unsigned nr_in_fences = 0;
          unsigned max_wait_event_syncobjs = util_dynarray_num_elements(
@@ -811,6 +824,12 @@ panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue, struct vk_queue_subm
          vk_sync_as_drm_syncobj(submit->signals[i].sync);
 
       panvk_queue_transfer_sync(queue, syncobj->syncobj);
+   }
+
+   if (unlikely(panvk_valk_stats_on)) {
+      VALK_STAT_ADD(submits, 1);
+      VALK_STAT_ADD(submit_ns, os_time_get_nano() - stats_t0);
+      panvk_valk_stats_print();
    }
 
    return VK_SUCCESS;

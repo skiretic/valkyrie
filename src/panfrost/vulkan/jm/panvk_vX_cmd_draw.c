@@ -2371,6 +2371,7 @@ prepare_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
         vs->info.writes_global)) {
       batch->no_frag_dep = false;
       cmdbuf->state.jm_vs_frag_dep = false;
+      VALK_STAT_ADD(dep_lazy_resolved, 1);
    }
 #endif
 

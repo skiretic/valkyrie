@@ -44,6 +44,28 @@ enum panvk_debug_flags {
 
 extern uint64_t panvk_debug;
 
+/* LOCAL (Valkyrie, valkyrie-perf): VALK_STATS=1 prints one line of driver
+ * counters per second to stderr (submits, batches, jobs, BOs listed, time in
+ * vkQueueSubmit, re-issue waits, barrier splits), to see an app's submit
+ * pattern without a capture. Off: one predicted branch per counted event. */
+struct panvk_valk_stats {
+   uint64_t submits, batches, vtc_jobs, frag_jobs, bos, reissued,
+      reissue_wait_ns, submit_ns, barriers, barrier_rp_splits, dep_now,
+      dep_lazy, dep_lazy_resolved;
+};
+
+extern bool panvk_valk_stats_on;
+extern struct panvk_valk_stats panvk_valk_stats;
+
+#define VALK_STAT_ADD(field, n)                                                \
+   do {                                                                        \
+      if (unlikely(panvk_valk_stats_on))                                       \
+         __atomic_fetch_add(&panvk_valk_stats.field, (uint64_t)(n),            \
+                            __ATOMIC_RELAXED);                                 \
+   } while (0)
+
+void panvk_valk_stats_print(void);
+
 #if defined(VK_USE_PLATFORM_WAYLAND_KHR) || \
     defined(VK_USE_PLATFORM_XCB_KHR) || \
     defined(VK_USE_PLATFORM_XLIB_KHR) || \

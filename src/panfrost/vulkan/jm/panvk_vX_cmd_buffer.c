@@ -957,11 +957,14 @@ panvk_per_arch(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
    }
 #endif
 
+   VALK_STAT_ADD(barriers, 1);
    switch (barrier_frag_to_vtc_kind(pDependencyInfo)) {
    case PANVK_FRAG_DEP_NOW:
+      VALK_STAT_ADD(dep_now, 1);
       panvk_cmd_jm_add_frag_dep(cmdbuf);
       break;
    case PANVK_FRAG_DEP_LAZY:
+      VALK_STAT_ADD(dep_lazy, 1);
       cmdbuf->state.jm_vs_frag_dep = true;
       break;
    default:
@@ -974,6 +977,8 @@ panvk_per_arch(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
     * barrier flag set to true.
     */
    if (cmdbuf->cur_batch) {
+      if (cmdbuf->state.gfx.render.in_render_pass)
+         VALK_STAT_ADD(barrier_rp_splits, 1);
       panvk_per_arch(cmd_close_batch)(cmdbuf);
       panvk_per_arch(cmd_open_batch)(cmdbuf);
    }
