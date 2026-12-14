@@ -2610,7 +2610,9 @@ jm_draw_stats(struct panvk_cmd_buffer *cmdbuf, uint64_t cmds,
    if (!cmdbuf->state.jm_stats.addr)
       return;
 
-   const bool gs = cmdbuf->state.gfx.gs.shader != NULL;
+   /* The XFB passthrough GS is not an API GS: such a draw counts as one
+    * without a GS (clipping from the draw parameters). */
+   const bool gs = cmdbuf->state.gfx.gs.api_shader != NULL;
    const struct panlib_jm_draw_stats_args args = {
       .ia_vertices = JM_STAT(cmdbuf, INPUT_ASSEMBLY_VERTICES),
       .ia_primitives = JM_STAT(cmdbuf, INPUT_ASSEMBLY_PRIMITIVES),
@@ -2649,12 +2651,21 @@ jm_draw_stats_direct(struct panvk_cmd_buffer *cmdbuf,
       jm_draw_stats(cmdbuf, cmds, 1, sizeof(cmd), draw->info.prim);
 }
 
+/* Does this GS draw add GS statistics? Only an API GS: XFB's passthrough GS
+ * is counted by jm_draw_stats() as a draw without a GS. */
+static bool
+jm_gs_stats_active(const struct panvk_cmd_buffer *cmdbuf)
+{
+   return cmdbuf->state.jm_stats.addr && cmdbuf->state.gfx.gs.api_shader &&
+          cmdbuf->state.gfx.gs.shader == cmdbuf->state.gfx.gs.api_shader;
+}
+
 /* GS invocations/primitives and clipping counts of a GS draw, after the GS
  * wrote the rasterization draw (gp->draw) and its index buffer (rast). */
 static void
 jm_gs_stats(struct panvk_cmd_buffer *cmdbuf, const struct panvk_draw_info *rast)
 {
-   if (!cmdbuf->state.jm_stats.addr)
+   if (!jm_gs_stats_active(cmdbuf))
       return;
 
    const struct panvk_shader *gs = cmdbuf->state.gfx.gs.shader;
@@ -2747,7 +2758,7 @@ jm_launch_gs(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw,
       padded_vertex_count(cmdbuf, rast.vertex.count, rast.instance.count);
 
    /* LOCAL (Valkyrie, RP4-71): after the GS, a barrier job. */
-   if (cmdbuf->state.jm_stats.addr) {
+   if (jm_gs_stats_active(cmdbuf)) {
       jm_gs_stats(cmdbuf, &rast);
       job = 0;
    }
@@ -4203,7 +4214,7 @@ jm_draw_gs_indirect(struct panvk_cmd_buffer *cmdbuf,
    }
 
    /* LOCAL (Valkyrie, RP4-71): after the GS, a barrier job. */
-   if (cmdbuf->state.jm_stats.addr) {
+   if (jm_gs_stats_active(cmdbuf)) {
       jm_gs_stats(cmdbuf, &rast_draw.info);
       dep = 0;
    }
