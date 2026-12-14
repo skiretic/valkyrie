@@ -203,7 +203,7 @@ panvk_per_arch(get_physical_device_extensions)(
 #endif
       .EXT_private_data = true,
       /* LOCAL (Valkyrie, RP4-71) */
-      .EXT_primitives_generated_query = PAN_ARCH == 9 && PANVK_DEBUG(PGQ),
+      .EXT_primitives_generated_query = PAN_ARCH == 9 && !PANVK_DEBUG(NO_PGQ),
       .EXT_primitive_topology_list_restart = true,
       .EXT_provoking_vertex = true,
       .EXT_queue_family_foreign = true,
@@ -632,11 +632,11 @@ panvk_per_arch(get_physical_device_features)(
       .minLod = true,
 
       /* VK_EXT_primitives_generated_query (LOCAL, Valkyrie RP4-71) */
-      .primitivesGeneratedQuery = PAN_ARCH == 9 && PANVK_DEBUG(PGQ),
+      .primitivesGeneratedQuery = PAN_ARCH == 9 && !PANVK_DEBUG(NO_PGQ),
       .primitivesGeneratedQueryWithRasterizerDiscard =
-         PAN_ARCH == 9 && PANVK_DEBUG(PGQ),
+         PAN_ARCH == 9 && !PANVK_DEBUG(NO_PGQ),
       .primitivesGeneratedQueryWithNonZeroStreams =
-         PAN_ARCH == 9 && PANVK_DEBUG(PGQ),
+         PAN_ARCH == 9 && !PANVK_DEBUG(NO_PGQ),
 
       /* VK_EXT_primitive_topology_list_restart */
       .primitiveTopologyListRestart = true,
