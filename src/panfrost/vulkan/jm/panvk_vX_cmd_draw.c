@@ -66,6 +66,11 @@ struct panvk_draw_data {
    /* LOCAL (Valkyrie, RP4-71 M2): the views this copy of a multiview draw is
     * issued for (jm_gs_per_view()), 0 = every view of render.view_mask. */
    uint32_t jm_views;
+
+   /* LOCAL (Valkyrie, RP4-71): a job of jm_first_dep_batch the draw must
+    * wait on (the vkCmdDrawIndirectByteCountEXT kernel), 0 = none. */
+   unsigned jm_first_dep;
+   struct panvk_batch *jm_first_dep_batch;
 #endif
    union {
       uint64_t psiz;
@@ -2086,6 +2091,129 @@ prepare_gs_desc(struct panvk_cmd_buffer *cmdbuf)
       cmdbuf, desc_state, desc_info, gs_desc_state, 1);
 }
 
+/* LOCAL (Valkyrie, RP4-71): transform feedback.
+ *
+ * libpoly does the capture: the GS rasterization variant stores the
+ * captured outputs, the pre-GS program (1 thread, before the GS main)
+ * clamps the primitive counts to the buffer space, bumps the offsets and the
+ * query counters. A VS-only pipeline gets libpoly's passthrough GS while
+ * XFB or an XFB query is active (jm_xfb_bind_gs()). Per draw:
+ *
+ *   SW VS -> [GS count -> prefix sum] -> pre-GS -> GS main -> rast draw
+ *
+ * The pre-GS program of a draw waits on the previous job of the batch that
+ * touches the offsets (batch->jm_xfb_last_job): the previous draw's pre-GS
+ * program, a Begin/End counter copy, a byte-count kernel. Batches run in
+ * order, so this only matters inside a batch.
+ */
+static bool
+jm_xfb_query_active(const struct panvk_cmd_buffer *cmdbuf)
+{
+   const uint64_t *q = cmdbuf->state.gfx.xfb.query;
+   return q[0] || q[1] || q[2] || q[3];
+}
+
+/* 64 zeroed bytes: [0, 16) offsets of unbound/inactive buffers (stay 0, no
+ * primitive fits a 0-byte buffer), [32, 40) sink of unused counters. */
+static uint64_t
+jm_xfb_scratch(struct panvk_cmd_buffer *cmdbuf)
+{
+   if (!cmdbuf->state.gfx.xfb.scratch) {
+      struct pan_ptr mem = panvk_cmd_alloc_dev_mem(cmdbuf, desc, 64, 16);
+      if (!mem.gpu)
+         return 0;
+      memset(mem.cpu, 0, 64);
+      cmdbuf->state.gfx.xfb.scratch = mem.gpu;
+   }
+   return cmdbuf->state.gfx.xfb.scratch;
+}
+
+/* Bind the GS the draw uses: the application's, or the passthrough GS of
+ * the bound VS while its outputs are captured or counted. */
+static VkResult
+jm_xfb_bind_gs(struct panvk_cmd_buffer *cmdbuf, enum mesa_prim prim)
+{
+   struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+   struct panvk_cmd_graphics_state *gfx = &cmdbuf->state.gfx;
+   const struct panvk_shader *gs = gfx->gs.api_shader;
+   struct panvk_shader *vs = (struct panvk_shader *)gfx->vs.shader;
+
+   if (!gs && vs && vs->xfb.info &&
+       (gfx->xfb.active || jm_xfb_query_active(cmdbuf))) {
+      gs = panvk_per_arch(xfb_passthrough_gs)(dev, vs, u_decomposed_prim(prim));
+      if (!gs) {
+         vk_command_buffer_set_error(&cmdbuf->vk,
+                                     VK_ERROR_OUT_OF_HOST_MEMORY);
+         return VK_ERROR_OUT_OF_HOST_MEMORY;
+      }
+   }
+
+   if (gfx->gs.shader != gs) {
+      gfx->gs.shader = gs;
+      gfx_state_set_dirty(cmdbuf, GS);
+      gfx_state_set_dirty(cmdbuf, GS_PUSH_UNIFORMS);
+   }
+
+   return VK_SUCCESS;
+}
+
+/* Does this GS draw run the count/pre-GS programs? */
+static bool
+jm_gs_needs_pre(const struct panvk_cmd_buffer *cmdbuf,
+                const struct panvk_shader *gs)
+{
+   return gs->gs_info.xfb || jm_xfb_query_active(cmdbuf);
+}
+
+static VkResult
+jm_xfb_fill_gp(struct panvk_cmd_buffer *cmdbuf,
+               struct poly_geometry_params *gp, const struct poly_gs_info *gsi,
+               bool indirect)
+{
+   const struct panvk_cmd_graphics_state *gfx = &cmdbuf->state.gfx;
+   const uint64_t scratch = jm_xfb_scratch(cmdbuf);
+   if (!scratch)
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+
+   for (unsigned i = 0; i < 4; i++) {
+      if (gfx->xfb.active && gfx->xfb.addr[i] && gfx->xfb.offsets) {
+         gp->xfb_base_original[i] = gfx->xfb.addr[i];
+         gp->xfb_size[i] = gfx->xfb.size[i];
+         gp->xfb_offs_ptrs[i] = gfx->xfb.offsets + i * sizeof(uint32_t);
+      } else {
+         gp->xfb_base_original[i] = scratch;
+         gp->xfb_size[i] = 0;
+         gp->xfb_offs_ptrs[i] = scratch + i * sizeof(uint32_t);
+      }
+   }
+
+   for (unsigned i = 0; i < 4; i++) {
+      const uint64_t q = gfx->xfb.query[i];
+      gp->xfb_prims_generated_counter[i] = q ? q : scratch + 32;
+      gp->prims_generated_counter[i] = q ? q + 8 : scratch + 32;
+      gp->xfb_overflow[i] = scratch + 32;
+   }
+   gp->xfb_any_overflow = scratch + 32;
+
+   gp->count_buffer_stride = gsi->count_words * 4;
+   if (!gsi->prefix_sum && gp->count_buffer_stride) {
+      struct pan_ptr c = panvk_cmd_alloc_dev_mem(cmdbuf, desc, 16, 16);
+      if (!c.gpu)
+         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      memset(c.cpu, 0, 16);
+      gp->count_buffer = c.gpu;
+   } else if (gsi->prefix_sum && !indirect) {
+      const uint32_t size =
+         MAX2(gp->input_primitives * gp->count_buffer_stride, 4);
+      struct pan_ptr c = panvk_cmd_alloc_dev_mem(cmdbuf, desc, size, 16);
+      if (!c.gpu)
+         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      gp->count_buffer = c.gpu;
+   }
+
+   return VK_SUCCESS;
+}
+
 /* Extra vertices of VS output memory: IDVS shades vertex IDs in groups of
  * 4 (RP4-22), and the GS rasterization shader of a lane past the end of the
  * draw re-runs the GS of an input primitive past the end, which reads up to
@@ -2183,6 +2311,12 @@ jm_prepare_poly(struct panvk_cmd_buffer *cmdbuf,
       gp->output_index_buffer = ib.gpu;
    }
 
+   if (jm_gs_needs_pre(cmdbuf, gs)) {
+      VkResult result = jm_xfb_fill_gp(cmdbuf, gp, gsi, indirect);
+      if (result != VK_SUCCESS)
+         return result;
+   }
+
    struct pan_ptr gp_mem =
       panvk_cmd_upload_dev_mem(cmdbuf, desc, gp, sizeof(*gp), 8);
    if (!gp_mem.gpu)
@@ -2255,17 +2389,76 @@ jm_emit_gfx_cs(struct panvk_cmd_buffer *cmdbuf,
 
 /* Add a compute job of jm_emit_gfx_cs(). Returns the job index, 0 on error. */
 static unsigned
-jm_launch_gfx_cs(struct panvk_cmd_buffer *cmdbuf,
-                 const struct panvk_shader_variant *cs,
-                 const struct panvk_shader_desc_state *cs_desc_state,
-                 const uint32_t grid[3], unsigned dep)
+jm_launch_gfx_cs2(struct panvk_cmd_buffer *cmdbuf,
+                  const struct panvk_shader_variant *cs,
+                  const struct panvk_shader_desc_state *cs_desc_state,
+                  const uint32_t grid[3], unsigned dep, unsigned dep2)
 {
    struct pan_ptr job = jm_emit_gfx_cs(cmdbuf, cs, cs_desc_state, grid, NULL);
    if (!job.gpu)
       return 0;
 
    return pan_jc_add_job(&cmdbuf->cur_batch->vtc_jc, MALI_JOB_TYPE_COMPUTE,
-                         false, false, dep, 0, &job, false);
+                         false, false, dep, dep2, &job, false);
+}
+
+static unsigned
+jm_launch_gfx_cs(struct panvk_cmd_buffer *cmdbuf,
+                 const struct panvk_shader_variant *cs,
+                 const struct panvk_shader_desc_state *cs_desc_state,
+                 const uint32_t grid[3], unsigned dep)
+{
+   return jm_launch_gfx_cs2(cmdbuf, cs, cs_desc_state, grid, dep, 0);
+}
+
+/* LOCAL (Valkyrie, RP4-71): the XFB/query programs of a GS draw after its
+ * SW VS (job *dep): [count (count_job, emitted NOT_STARTED by indirect
+ * draws, else launched over grid)] -> [prefix sum] -> pre-GS. Returns false
+ * on error. */
+static bool
+jm_launch_gs_pre(struct panvk_cmd_buffer *cmdbuf, const uint32_t grid[3],
+                 struct pan_ptr *count_job, unsigned *dep)
+{
+   const struct panvk_shader *gs = cmdbuf->state.gfx.gs.shader;
+   const struct poly_gs_info *gsi = &gs->gs_info;
+   const struct panvk_shader_variant *count = panvk_count_gs_variant(gs);
+   const struct panvk_shader_variant *pre = panvk_pre_gs_variant(gs);
+   struct panvk_batch *batch = cmdbuf->cur_batch;
+   unsigned job = *dep;
+
+   if (gsi->count_words && count->bin_size) {
+      if (count_job && count_job->gpu) {
+         util_dynarray_append(&batch->jobs, count_job->cpu);
+         job = pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_NOT_STARTED,
+                              false, false, job, 0, count_job, false);
+      } else if (!count_job && grid[0] && grid[1]) {
+         job = jm_launch_gfx_cs(cmdbuf, count, &cmdbuf->state.gfx.gs.desc,
+                                grid, job);
+         if (!job)
+            return false;
+      }
+   }
+
+   if (gsi->prefix_sum) {
+      struct panvk_precomp_ctx precomp_ctx = panvk_per_arch(precomp_cs)(cmdbuf);
+      const struct panlib_jm_prefix_sum_geom_args args = {
+         .p = cmdbuf->state.gfx.poly.gp_addr,
+      };
+      panlib_jm_prefix_sum_geom_struct(&precomp_ctx,
+                                       panlib_1d_with_jm_deps(1, job, 0),
+                                       PANLIB_BARRIER_NONE, args);
+      job = batch->vtc_jc.job_index;
+   }
+
+   static const uint32_t one[3] = {1, 1, 1};
+   job = jm_launch_gfx_cs2(cmdbuf, pre, &cmdbuf->state.gfx.gs.desc, one, job,
+                           batch->jm_xfb_last_job);
+   if (!job)
+      return false;
+
+   batch->jm_xfb_last_job = job;
+   *dep = job;
+   return true;
 }
 
 /* Run the SW VS and the GS of a direct draw and turn *draw into the draw of
@@ -2295,6 +2488,10 @@ jm_launch_gs(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw,
       if (!job)
          return false;
    }
+
+   if (jm_gs_needs_pre(cmdbuf, gs) &&
+       !jm_launch_gs_pre(cmdbuf, gs_grid, NULL, &job))
+      return false;
 
    if (main->bin_size && gs_grid[0] && gs_grid[1]) {
       job = jm_launch_gfx_cs(cmdbuf, main, &cmdbuf->state.gfx.gs.desc,
@@ -3152,6 +3349,11 @@ jm_merge_before_draw(struct panvk_cmd_buffer *cmdbuf)
 static void
 panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
 {
+#if PAN_ARCH == 9
+   /* LOCAL (Valkyrie, RP4-71): before anything looks at the GS. */
+   if (jm_xfb_bind_gs(cmdbuf, draw->info.prim) != VK_SUCCESS)
+      return;
+#endif
    const struct panvk_shader_variant *vs =
       get_hw_vs(cmdbuf);
    VkResult result;
@@ -3634,6 +3836,17 @@ jm_draw_gs_indirect(struct panvk_cmd_buffer *cmdbuf,
          return;
    }
 
+   /* LOCAL (Valkyrie, RP4-71): XFB / query programs. */
+   const bool needs_pre = jm_gs_needs_pre(cmdbuf, gs);
+   struct pan_ptr count_job = {0};
+   if (needs_pre && gsi->count_words &&
+       panvk_count_gs_variant(gs)->bin_size) {
+      count_job = jm_emit_gfx_cs(cmdbuf, panvk_count_gs_variant(gs),
+                                 &cmdbuf->state.gfx.gs.desc, no_grid, NULL);
+      if (!count_job.gpu)
+         return;
+   }
+
    uint64_t first_vertex_sysval = 0x8ull << 60;
    uint64_t first_instance_sysval = 0x8ull << 60;
    if (vs_job.gpu && shader_uses_sysval(vs, graphics, vs.first_vertex)) {
@@ -3682,6 +3895,7 @@ jm_draw_gs_indirect(struct panvk_cmd_buffer *cmdbuf,
       .vs_outputs = vs->info.outputs_written,
       .vs_job = vs_job.gpu,
       .gs_job = gs_job.gpu,
+      .count_job = count_job.gpu,
       .first_vertex_sysval = first_vertex_sysval,
       .first_instance_sysval = first_instance_sysval,
       .attribs = attribs_dev_addr,
@@ -3697,8 +3911,11 @@ jm_draw_gs_indirect(struct panvk_cmd_buffer *cmdbuf,
       .max_indices = gsi->max_indices,
       .shape = gsi->shape,
    };
+   /* LOCAL (Valkyrie, RP4-71): the byte-count kernel that wrote the draw. */
+   const unsigned first_dep = draw->jm_first_dep_batch == batch
+                                 ? draw->jm_first_dep : 0;
    panlib_jm_gs_setup_indirect_struct(&precomp_ctx,
-                                      panlib_1d_with_jm_deps(1, dep, 0),
+                                      panlib_1d_with_jm_deps(1, dep, first_dep),
                                       PANLIB_BARRIER_JM_SUPPRESS_PREFETCH,
                                       setup);
    dep = batch->vtc_jc.job_index;
@@ -3708,6 +3925,8 @@ jm_draw_gs_indirect(struct panvk_cmd_buffer *cmdbuf,
       dep = pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_NOT_STARTED, false,
                            false, dep, 0, &vs_job, false);
    }
+   if (needs_pre && !jm_launch_gs_pre(cmdbuf, no_grid, &count_job, &dep))
+      return;
    if (gs_job.gpu) {
       util_dynarray_append(&batch->jobs, gs_job.cpu);
       dep = pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_NOT_STARTED, false,
@@ -3750,6 +3969,9 @@ panvk_cmd_draw_indirect(struct panvk_cmd_buffer *cmdbuf,
                         struct panvk_draw_data *draw)
 {
 #if PAN_ARCH == 9
+   if (jm_xfb_bind_gs(cmdbuf, draw->info.prim) != VK_SUCCESS)
+      return;
+
    jm_merge_before_draw(cmdbuf);
 
    /* LOCAL (Valkyrie, RP4-71 M2): multiDrawIndirect on v9 = one indirect
@@ -4340,6 +4562,193 @@ panvk_per_arch(CmdDrawIndexedIndirect)(VkCommandBuffer commandBuffer,
 
    panvk_cmd_draw_indirect(cmdbuf, &draw);
 }
+
+#if PAN_ARCH == 9
+/* LOCAL (Valkyrie, RP4-71): VK_EXT_transform_feedback, see
+ * jm_xfb_query_active() for the scheme. */
+VKAPI_ATTR void VKAPI_CALL
+panvk_per_arch(CmdBindTransformFeedbackBuffersEXT)(
+   VkCommandBuffer commandBuffer, uint32_t firstBinding, uint32_t bindingCount,
+   const VkBuffer *pBuffers, const VkDeviceSize *pOffsets,
+   const VkDeviceSize *pSizes)
+{
+   VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+
+   for (uint32_t i = 0; i < bindingCount; i++) {
+      VK_FROM_HANDLE(panvk_buffer, buffer, pBuffers[i]);
+      const uint32_t idx = firstBinding + i;
+      uint64_t size = (pSizes && pSizes[i] != VK_WHOLE_SIZE)
+                         ? pSizes[i]
+                         : buffer->vk.size - pOffsets[i];
+
+      assert(idx < 4);
+      cmdbuf->state.gfx.xfb.addr[idx] =
+         panvk_buffer_gpu_ptr(buffer, pOffsets[i]);
+      cmdbuf->state.gfx.xfb.size[idx] = MIN2(size, UINT32_MAX);
+   }
+}
+
+static struct panvk_batch *
+jm_xfb_batch(struct panvk_cmd_buffer *cmdbuf)
+{
+   if (!cmdbuf->cur_batch)
+      panvk_per_arch(cmd_open_batch)(cmdbuf);
+   return cmdbuf->cur_batch;
+}
+
+static void
+jm_xfb_counters(VkCommandBuffer commandBuffer, uint32_t firstCounterBuffer,
+                uint32_t counterBufferCount, const VkBuffer *pCounterBuffers,
+                const VkDeviceSize *pCounterBufferOffsets, bool begin)
+{
+   VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+   struct panvk_cmd_graphics_state *gfx = &cmdbuf->state.gfx;
+
+   gfx->xfb.active = begin;
+
+   if (!gfx->xfb.offsets) {
+      struct pan_ptr mem = panvk_cmd_alloc_dev_mem(cmdbuf, desc, 16, 16);
+      if (!mem.gpu) {
+         vk_command_buffer_set_error(&cmdbuf->vk,
+                                     VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         return;
+      }
+      memset(mem.cpu, 0, 16);
+      gfx->xfb.offsets = mem.gpu;
+   }
+
+   uint64_t counters[4] = {0};
+   bool any = false;
+   for (uint32_t i = 0; pCounterBuffers && i < counterBufferCount; i++) {
+      if (pCounterBuffers[i] == VK_NULL_HANDLE)
+         continue;
+
+      VK_FROM_HANDLE(panvk_buffer, buffer, pCounterBuffers[i]);
+      const uint64_t offset =
+         pCounterBufferOffsets ? pCounterBufferOffsets[i] : 0;
+      assert(firstCounterBuffer + i < 4);
+      counters[firstCounterBuffer + i] = panvk_buffer_gpu_ptr(buffer, offset);
+      any = true;
+   }
+
+   /* End without counter buffers: nothing to store. */
+   if (!begin && !any)
+      return;
+
+   struct panvk_batch *batch = jm_xfb_batch(cmdbuf);
+   struct panvk_precomp_ctx precomp_ctx = panvk_per_arch(precomp_cs)(cmdbuf);
+   const struct panlib_precomp_grid grid =
+      panlib_1d_with_jm_deps(1, batch->jm_xfb_last_job, 0);
+
+   if (begin) {
+      const struct panlib_jm_xfb_begin_args args = {
+         .offsets = gfx->xfb.offsets,
+         .counter0 = counters[0],
+         .counter1 = counters[1],
+         .counter2 = counters[2],
+         .counter3 = counters[3],
+      };
+      panlib_jm_xfb_begin_struct(&precomp_ctx, grid, PANLIB_BARRIER_NONE,
+                                 args);
+   } else {
+      const struct panlib_jm_xfb_end_args args = {
+         .offsets = gfx->xfb.offsets,
+         .counter0 = counters[0],
+         .counter1 = counters[1],
+         .counter2 = counters[2],
+         .counter3 = counters[3],
+      };
+      panlib_jm_xfb_end_struct(&precomp_ctx, grid, PANLIB_BARRIER_NONE, args);
+   }
+
+   batch->jm_xfb_last_job = batch->vtc_jc.job_index;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+panvk_per_arch(CmdBeginTransformFeedbackEXT)(
+   VkCommandBuffer commandBuffer, uint32_t firstCounterBuffer,
+   uint32_t counterBufferCount, const VkBuffer *pCounterBuffers,
+   const VkDeviceSize *pCounterBufferOffsets)
+{
+   jm_xfb_counters(commandBuffer, firstCounterBuffer, counterBufferCount,
+                   pCounterBuffers, pCounterBufferOffsets, true);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+panvk_per_arch(CmdEndTransformFeedbackEXT)(
+   VkCommandBuffer commandBuffer, uint32_t firstCounterBuffer,
+   uint32_t counterBufferCount, const VkBuffer *pCounterBuffers,
+   const VkDeviceSize *pCounterBufferOffsets)
+{
+   jm_xfb_counters(commandBuffer, firstCounterBuffer, counterBufferCount,
+                   pCounterBuffers, pCounterBufferOffsets, false);
+}
+
+/* A 1-thread kernel turns the counter into a VkDrawIndirectCommand, then the
+ * v9 indirect draw paths run it (waiting on the kernel). */
+VKAPI_ATTR void VKAPI_CALL
+panvk_per_arch(CmdDrawIndirectByteCountEXT)(
+   VkCommandBuffer commandBuffer, uint32_t instanceCount,
+   uint32_t firstInstance, VkBuffer counterBuffer,
+   VkDeviceSize counterBufferOffset, uint32_t counterOffset,
+   uint32_t vertexStride)
+{
+   VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+   VK_FROM_HANDLE(panvk_buffer, counter, counterBuffer);
+
+   if (instanceCount == 0 || vertexStride == 0)
+      return;
+
+   struct panvk_draw_data draw = {
+      .info = {
+         .indirect.draw_count = 1,
+         .indirect.stride = sizeof(VkDrawIndirectCommand),
+         .prim = panvk_get_client_prim(cmdbuf),
+      },
+   };
+
+   if (jm_xfb_bind_gs(cmdbuf, draw.info.prim) != VK_SUCCESS)
+      return;
+
+   jm_merge_before_draw(cmdbuf);
+
+   struct pan_ptr cmd =
+      panvk_cmd_alloc_dev_mem(cmdbuf, desc, sizeof(VkDrawIndirectCommand), 16);
+   if (!cmd.gpu) {
+      vk_command_buffer_set_error(&cmdbuf->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      return;
+   }
+
+   struct panvk_batch *batch = jm_xfb_batch(cmdbuf);
+   struct panvk_precomp_ctx precomp_ctx = panvk_per_arch(precomp_cs)(cmdbuf);
+   const struct panlib_jm_xfb_byte_count_args args = {
+      .out = cmd.gpu,
+      .counter = panvk_buffer_gpu_ptr(counter, counterBufferOffset),
+      .counter_offset = counterOffset,
+      .vertex_stride = vertexStride,
+      .instance_count = instanceCount,
+      .first_instance = firstInstance,
+   };
+   panlib_jm_xfb_byte_count_struct(
+      &precomp_ctx, panlib_1d_with_jm_deps(1, batch->jm_xfb_last_job, 0),
+      PANLIB_BARRIER_NONE, args);
+   batch->jm_xfb_last_job = batch->vtc_jc.job_index;
+
+   draw.info.indirect.buffer_dev_addr = cmd.gpu;
+   draw.jm_first_dep = batch->vtc_jc.job_index;
+   draw.jm_first_dep_batch = batch;
+
+   if (cmdbuf->state.gfx.sysvals.vs.draw_id != 0) {
+      cmdbuf->state.gfx.sysvals.vs.draw_id = 0;
+      gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
+   }
+
+   if (cmdbuf->state.gfx.gs.shader)
+      jm_draw_gs_indirect(cmdbuf, &draw);
+   else
+      jm_draw_indirect(cmdbuf, &draw, draw.jm_first_dep);
+}
+#endif
 
 VKAPI_ATTR void VKAPI_CALL
 panvk_per_arch(CmdBeginRendering)(VkCommandBuffer commandBuffer,

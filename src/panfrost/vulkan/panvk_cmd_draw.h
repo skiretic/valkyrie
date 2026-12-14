@@ -216,7 +216,27 @@ struct panvk_cmd_graphics_state {
    struct {
       const struct panvk_shader *shader;
       struct panvk_shader_desc_state desc;
+      /* LOCAL (Valkyrie, RP4-71): the bound (API) GS. shader is the one
+       * used for draws: api_shader, or the XFB passthrough GS of the bound
+       * VS while transform feedback (or an XFB query) is active. */
+      const struct panvk_shader *api_shader;
    } gs;
+
+#if PAN_ARCH == 9
+   /* LOCAL (Valkyrie, RP4-71): transform feedback state. */
+   struct {
+      bool active;
+      uint64_t addr[4];
+      uint32_t size[4];
+      /* 4 x uint32 byte offsets into the bound buffers, GPU memory of the
+       * command buffer, allocated on first Begin. */
+      uint64_t offsets;
+      /* TRANSFORM_FEEDBACK_STREAM query report per stream, 0 = none. */
+      uint64_t query[4];
+      /* Zeroed scratch words for the counters of an inactive XFB/query. */
+      uint64_t scratch;
+   } xfb;
+#endif
 
    struct {
       const struct panvk_shader *shader;

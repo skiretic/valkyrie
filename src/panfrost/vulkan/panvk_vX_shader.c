@@ -243,6 +243,11 @@ panvk_lower_sysvals(nir_builder *b, nir_instr *instr, void *data)
       val = load_sysval(b, graphics, bit_size, poly.provoking_vertex);
       break;
 
+   case nir_intrinsic_ro_to_rw_poly:
+      /* LOCAL (Valkyrie, RP4-71): no read-only aliases on Mali. */
+      val = intr->src[0].ssa;
+      break;
+
    case nir_intrinsic_load_stat_query_address_poly:
       /* TODO: we don't support stat queries yet */
       val = nir_imm_int64(b, PAN_SHADER_OOB_ADDRESS);
@@ -1787,6 +1792,14 @@ panvk_shader_destroy(struct vk_device *vk_dev, struct vk_shader *vk_shader,
    panvk_pool_free_mem(&shader->desc_info.others.map);
 #endif
 
+   /* LOCAL (Valkyrie, RP4-71) */
+   for (unsigned p = 0; p < ARRAY_SIZE(shader->xfb.passthrough); p++) {
+      if (shader->xfb.passthrough[p])
+         panvk_shader_destroy(vk_dev, &shader->xfb.passthrough[p]->vk,
+                              &vk_dev->alloc);
+   }
+   free(shader->xfb.info);
+
    vk_shader_free(vk_dev, pAllocator, &shader->vk);
 }
 
@@ -1856,6 +1869,67 @@ panvk_nir_lower_compute_vs(nir_shader *nir)
             nir_metadata_control_flow, NULL);
 }
 
+/* LOCAL (Valkyrie, RP4-71): make the outputs of a GS rasterization shader
+ * follow the varying layout of a vertex shader (the XFB passthrough GS takes
+ * the VS's place in front of an FS compiled against that layout): base =
+ * slot index of the location, value converted to the slot's bit size and
+ * trimmed to its components, outputs the VS did not have dropped. */
+static bool
+remap_output_to_layout(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   const struct pan_varying_layout *layout = data;
+
+   if (intr->intrinsic != nir_intrinsic_store_output)
+      return false;
+
+   const nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+   const struct pan_varying_slot *slot = NULL;
+   unsigned idx;
+   for (idx = 0; idx < layout->count; idx++) {
+      slot = pan_varying_layout_slot_at(layout, idx);
+      if (slot && slot->location == sem.location)
+         break;
+      slot = NULL;
+   }
+
+   const unsigned comp = nir_intrinsic_component(intr);
+   if (!slot || comp >= slot->ncomps) {
+      nir_instr_remove(&intr->instr);
+      return true;
+   }
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *v = intr->src[0].ssa;
+   unsigned wrmask = nir_intrinsic_write_mask(intr);
+   if (comp + v->num_components > slot->ncomps) {
+      v = nir_trim_vector(b, v, slot->ncomps - comp);
+      wrmask &= BITFIELD_MASK(v->num_components);
+   }
+
+   const unsigned bits = nir_alu_type_get_type_size(slot->alu_type);
+   if (bits != v->bit_size) {
+      if (nir_alu_type_get_base_type(slot->alu_type) == nir_type_float)
+         v = nir_f2fN(b, v, bits);
+      else
+         v = nir_u2uN(b, v, bits);
+   }
+
+   nir_src_rewrite(&intr->src[0], v);
+   nir_intrinsic_set_base(intr, idx);
+   nir_intrinsic_set_src_type(intr, slot->alu_type);
+   nir_intrinsic_set_write_mask(intr, wrmask);
+   return true;
+}
+
+static bool
+panvk_nir_remap_outputs_to_layout(nir_shader *nir,
+                                  const struct pan_varying_layout *layout)
+{
+   return nir_shader_intrinsics_pass(nir, remap_output_to_layout,
+                                     nir_metadata_control_flow,
+                                     (void *)layout);
+}
+
 static VkResult
 panvk_compile_shader(struct panvk_device *dev,
                      struct vk_shader_compile_info *info,
@@ -1896,6 +1970,19 @@ panvk_compile_shader(struct panvk_device *dev,
    switch (info->stage) {
    case MESA_SHADER_VERTEX: {
       VkShaderStageFlags next_stage_mask = info->next_stage_mask;
+
+      /* LOCAL (Valkyrie, RP4-71): keep what the passthrough GS needs. */
+      if (info->nir->xfb_info && info->nir->xfb_info->output_count) {
+         size_t sz = nir_xfb_info_size(info->nir->xfb_info->output_count);
+         shader->xfb.info = malloc(sz);
+         if (!shader->xfb.info) {
+            vk_shader_free(&dev->vk, pAllocator, &shader->vk);
+            return panvk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+         }
+         memcpy(shader->xfb.info, info->nir->xfb_info, sz);
+         for (unsigned i = 0; i < 4; i++)
+            shader->xfb.stride[i] = info->nir->info.xfb_stride[i];
+      }
 
       /* Transform feedback is layered on top of geometry shaders. If there
        * is not a geometry shader in the pipeline, we will compile a geometry
@@ -2093,7 +2180,19 @@ panvk_compile_shader(struct panvk_device *dev,
          variant->own_bin = true;
 
          struct pan_varying_layout varying_layout;
-         if (variant - shader->variants == PANVK_GS_VARIANT_RAST) {
+         if (variant - shader->variants == PANVK_GS_VARIANT_RAST &&
+             vs_varying_layout) {
+            /* LOCAL (Valkyrie, RP4-71): XFB passthrough GS, which takes the
+             * place of a VS the FS was linked against: write the VS's
+             * varying layout. */
+#if PAN_ARCH == 9
+            NIR_PASS(_, nir, panvk_lower_vs_vertex_guard, true);
+#endif
+            varying_layout = *vs_varying_layout;
+            NIR_PASS(_, nir, panvk_nir_remap_outputs_to_layout,
+                     &varying_layout);
+            variant_inputs.varying_layout = &varying_layout;
+         } else if (variant - shader->variants == PANVK_GS_VARIANT_RAST) {
 #if PAN_ARCH == 9
             /* LOCAL (Valkyrie): the rasterization shader is an IDVS vertex
              * shader re-running the GS, and keeps the GS side effects: the
@@ -2394,6 +2493,101 @@ panvk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
    return result;
 }
 
+
+/* LOCAL (Valkyrie, RP4-71): transform feedback without an application GS =
+ * libpoly's passthrough GS (as Honeykrisp's hk_handle_passthrough_gs()),
+ * whose rasterization variant writes the VS's hardware varying layout. */
+struct panvk_shader *
+panvk_per_arch(xfb_passthrough_gs)(struct panvk_device *dev,
+                                   struct panvk_shader *vs, enum mesa_prim prim)
+{
+   assert(vs->vk.stage == MESA_SHADER_VERTEX && vs->xfb.info);
+   assert(prim < ARRAY_SIZE(vs->xfb.passthrough));
+
+   struct panvk_shader *gs = p_atomic_read(&vs->xfb.passthrough[prim]);
+   if (gs)
+      return gs;
+
+   simple_mtx_lock(&vs->xfb.lock);
+   gs = vs->xfb.passthrough[prim];
+   if (gs) {
+      simple_mtx_unlock(&vs->xfb.lock);
+      return gs;
+   }
+
+   const struct panvk_shader_variant *sw = &vs->variants[PANVK_VS_VARIANT_SW];
+   const struct panvk_shader_variant *hw = &vs->variants[PANVK_VS_VARIANT_HW];
+   const uint16_t xfb_outputs = vs->xfb.info->output_count;
+   const size_t key_size = poly_passthrough_gs_key_size(xfb_outputs);
+   struct poly_passthrough_gs_key *key = calloc(1, key_size);
+   if (!key) {
+      simple_mtx_unlock(&vs->xfb.lock);
+      return NULL;
+   }
+
+   key->prim = prim;
+   key->outputs = sw->info.outputs_written;
+   for (uint32_t i = 0; i < NUM_TOTAL_VARYING_SLOTS; i++) {
+      unsigned num_comps = 0;
+      switch (i) {
+      case VARYING_SLOT_TESS_LEVEL_OUTER:
+      case VARYING_SLOT_TESS_LEVEL_INNER:
+      case VARYING_SLOT_BOUNDING_BOX1:
+         num_comps = 4;
+         break;
+      default:
+         num_comps = nir_slot_num_components(i, MESA_SHADER_VERTEX);
+         break;
+      }
+      key->output_components[i] = num_comps ?: 4;
+      /* The SW VS stores 32-bit words; the rasterization variant converts
+       * to the HW layout's types (panvk_nir_remap_outputs_to_layout()). */
+      key->output_types[i] = nir_type_uint32;
+   }
+   typed_memcpy(key->xfb_stride, vs->xfb.stride, ARRAY_SIZE(key->xfb_stride));
+   memcpy(&key->xfb_info, vs->xfb.info, nir_xfb_info_size(xfb_outputs));
+
+   const nir_shader_compiler_options *options =
+      pan_get_nir_shader_compiler_options(PAN_ARCH, MESA_SHADER_GEOMETRY,
+                                          false);
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_GEOMETRY,
+                                                  options, "xfb passthrough");
+   poly_nir_passthrough_gs(&b, key);
+   free(key);
+
+   const struct vk_pipeline_robustness_state rs = {
+      .images = VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT,
+      .storage_buffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
+      .uniform_buffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
+      .vertex_inputs = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
+   };
+   struct vk_shader_compile_info info = {
+      .stage = MESA_SHADER_GEOMETRY,
+      .next_stage_mask = VK_SHADER_STAGE_FRAGMENT_BIT,
+      .nir = b.shader,
+      .robustness = &rs,
+   };
+
+   const struct pan_varying_layout *layout = &hw->info.varyings.formats;
+   pan_varying_layout_require_layout(layout);
+
+   struct vk_shader *out = NULL;
+   panvk_per_arch(compiler_lock)();
+   VkResult result = panvk_compile_shader(dev, &info, NULL, layout, NULL,
+                                          &dev->vk.alloc, &out);
+   panvk_per_arch(compiler_unlock)();
+   /* panvk_compile_shader() frees nothing of the NIR on success. */
+   ralloc_free(b.shader);
+
+   if (result == VK_SUCCESS) {
+      gs = container_of(out, struct panvk_shader, vk);
+      p_atomic_set(&vs->xfb.passthrough[prim], gs);
+   }
+
+   simple_mtx_unlock(&vs->xfb.lock);
+   return gs;
+}
+
 static VkResult
 shader_desc_info_deserialize(struct panvk_device *dev,
                              struct blob_reader *blob,
@@ -2581,6 +2775,28 @@ panvk_deserialize_shader(struct vk_device *vk_dev, struct blob_reader *blob,
          return vk_error(device, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
    }
 
+   /* LOCAL (Valkyrie, RP4-71) */
+   if (shader->vk.stage == MESA_SHADER_VERTEX) {
+      uint32_t n = blob_read_uint32(blob);
+      if (n) {
+         if (n > NIR_MAX_XFB_BUFFERS * 128) {
+            panvk_shader_destroy(vk_dev, &shader->vk, pAllocator);
+            return vk_error(device, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
+         }
+         blob_copy_bytes(blob, shader->xfb.stride, sizeof(shader->xfb.stride));
+         shader->xfb.info = malloc(nir_xfb_info_size(n));
+         if (!shader->xfb.info) {
+            panvk_shader_destroy(vk_dev, &shader->vk, pAllocator);
+            return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+         }
+         blob_copy_bytes(blob, shader->xfb.info, nir_xfb_info_size(n));
+      }
+      if (blob->overrun) {
+         panvk_shader_destroy(vk_dev, &shader->vk, pAllocator);
+         return vk_error(device, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
+      }
+   }
+
    panvk_shader_foreach_variant(shader, variant) {
       result = panvk_deserialize_shader_variant(vk_dev, blob, pAllocator,
                                                 variant);
@@ -2693,6 +2909,16 @@ panvk_shader_serialize(struct vk_device *vk_dev,
 
    if (shader->vk.stage == MESA_SHADER_GEOMETRY)
       blob_write_bytes(blob, &shader->gs_info, sizeof(shader->gs_info));
+
+   /* LOCAL (Valkyrie, RP4-71) */
+   if (shader->vk.stage == MESA_SHADER_VERTEX) {
+      uint32_t n = shader->xfb.info ? shader->xfb.info->output_count : 0;
+      blob_write_uint32(blob, n);
+      if (n) {
+         blob_write_bytes(blob, shader->xfb.stride, sizeof(shader->xfb.stride));
+         blob_write_bytes(blob, shader->xfb.info, nir_xfb_info_size(n));
+      }
+   }
 
    panvk_shader_foreach_variant(shader, variant) {
       panvk_shader_serialize_variant(vk_dev, variant, blob);
@@ -3138,7 +3364,9 @@ panvk_cmd_bind_shader(struct panvk_cmd_buffer *cmd, const mesa_shader_stage stag
       }
       break;
    case MESA_SHADER_GEOMETRY:
-      if (cmd->state.gfx.gs.shader != shader) {
+      if (cmd->state.gfx.gs.api_shader != shader ||
+          cmd->state.gfx.gs.shader != shader) {
+         cmd->state.gfx.gs.api_shader = shader;
          cmd->state.gfx.gs.shader = shader;
          gfx_state_set_dirty(cmd, GS);
          gfx_state_set_dirty(cmd, GS_PUSH_UNIFORMS);

@@ -21,6 +21,7 @@
 #include "panvk_mempool.h"
 
 #include "poly/nir/poly_nir.h"
+#include "util/simple_mtx.h"
 
 #include "vk_pipeline_layout.h"
 
@@ -535,6 +536,17 @@ struct panvk_shader {
    struct panvk_shader_desc_info desc_info;
    struct poly_gs_info gs_info;
 
+   /* LOCAL (Valkyrie, RP4-71): transform feedback of a vertex shader. The
+    * capture runs in a libpoly passthrough geometry shader, built at draw
+    * time per input primitive class (panvk_per_arch(xfb_passthrough_gs)())
+    * and cached here. info is NULL if the shader captures nothing. */
+   struct {
+      struct nir_xfb_info *info;
+      uint8_t stride[4];
+      simple_mtx_t lock;
+      struct panvk_shader *passthrough[MESA_PRIM_COUNT];
+   } xfb;
+
    struct panvk_shader_variant variants[];
 };
 
@@ -728,5 +740,11 @@ VkResult panvk_per_arch(create_shader_from_binary)(
 
 VkResult panvk_per_arch(create_shader)(
    struct panvk_device *dev, nir_shader *nir, struct panvk_shader **shader_out);
+
+/* LOCAL (Valkyrie, RP4-71): libpoly passthrough geometry shader carrying
+ * the transform feedback of vertex shader vs for input primitive prim
+ * (decomposed). Compiled on first use, owned by vs. NULL on error. */
+struct panvk_shader *panvk_per_arch(xfb_passthrough_gs)(
+   struct panvk_device *dev, struct panvk_shader *vs, enum mesa_prim prim);
 
 #endif

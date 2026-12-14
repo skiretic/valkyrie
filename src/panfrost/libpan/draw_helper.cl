@@ -255,6 +255,7 @@ panlib_jm_gs_setup_indirect(global struct poly_vertex_params *vp,
                             uint64_t vs_outputs,
                             global uint8_t *vs_job,
                             global uint8_t *gs_job,
+                            global uint8_t *count_job,
                             global uint32_t *first_vertex_sysval,
                             global uint32_t *first_instance_sysval,
                             global struct mali_attribute_packed *attribs,
@@ -283,6 +284,8 @@ panlib_jm_gs_setup_indirect(global struct poly_vertex_params *vp,
       panlib_patch_compute_job(vs_job, vp->grid);
    if (gs_job)
       panlib_patch_compute_job(gs_job, gp->grid);
+   if (count_job)
+      panlib_patch_compute_job(count_job, gp->grid);
 }
 
 /* LOCAL (Valkyrie, vertexPipelineStoresAndAtomics on v9): widen the vertex
@@ -346,6 +349,66 @@ panlib_draw_index_range_helper(global VkDrawIndexedIndirectCommand *cmd,
    }
 }
 
+/* LOCAL (Valkyrie, RP4-71): transform feedback on v9 JM. */
+
+/* vkCmdBeginTransformFeedbackEXT: load the byte offsets of the four buffers
+ * from the counter buffers given (0 = start at 0). */
+KERNEL(1)
+panlib_jm_xfb_begin(global uint32_t *offsets, uint64_t counter0,
+                    uint64_t counter1, uint64_t counter2, uint64_t counter3)
+{
+   const uint64_t c[4] = {counter0, counter1, counter2, counter3};
+
+   for (uint i = 0; i < 4; i++)
+      offsets[i] = c[i] ? *(global uint32_t *)c[i] : 0;
+}
+
+/* vkCmdEndTransformFeedbackEXT: store the byte offsets to the counter
+ * buffers given. */
+KERNEL(1)
+panlib_jm_xfb_end(global uint32_t *offsets, uint64_t counter0,
+                  uint64_t counter1, uint64_t counter2, uint64_t counter3)
+{
+   const uint64_t c[4] = {counter0, counter1, counter2, counter3};
+
+   for (uint i = 0; i < 4; i++) {
+      if (c[i])
+         *(global uint32_t *)c[i] = offsets[i];
+   }
+}
+
+/* Inclusive prefix sum of each word of the GS count buffer over the input
+ * primitives. libagx_prefix_sum_geom assumes 32-wide subgroups (G77 has
+ * 16); a serial loop is enough for the GS-with-dynamic-counts + XFB case. */
+KERNEL(1)
+panlib_jm_prefix_sum_geom(global struct poly_geometry_params *p)
+{
+   const uint words = p->count_buffer_stride / 4;
+   global uint *buf = p->count_buffer;
+
+   for (uint w = 0; w < words; w++) {
+      uint sum = 0;
+      for (uint i = 0; i < p->input_primitives; i++) {
+         sum += buf[i * words + w];
+         buf[i * words + w] = sum;
+      }
+   }
+}
+
+/* vkCmdDrawIndirectByteCountEXT: the VkDrawIndirectCommand of the draw. */
+KERNEL(1)
+panlib_jm_xfb_byte_count(global VkDrawIndirectCommand *out,
+                         constant uint32_t *counter, uint32_t counter_offset,
+                         uint32_t vertex_stride, uint32_t instance_count,
+                         uint32_t first_instance)
+{
+   int32_t bytes = (int32_t)*counter - (int32_t)counter_offset;
+
+   out->vertexCount = bytes > 0 ? (uint32_t)bytes / vertex_stride : 0;
+   out->instanceCount = instance_count;
+   out->firstVertex = 0;
+   out->firstInstance = first_instance;
+}
 #elif PAN_ARCH < 9
 
 struct panlib_draw_info {

@@ -133,6 +133,11 @@ panlib_copy_query_result(uint64_t pool_addr, global uint32_t *available_addr,
       case VK_QUERY_TYPE_TIMESTAMP:
          vk_write_query(dst, 0, flags, report_addr[0]);
          break;
+      /* LOCAL (Valkyrie, RP4-71) */
+      case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT:
+         vk_write_query(dst, 0, flags, report_addr[0]);
+         vk_write_query(dst, 1, flags, report_addr[1]);
+         break;
       default:
          UNREACHABLE("Unsupported query type");
          break;
@@ -140,7 +145,10 @@ panlib_copy_query_result(uint64_t pool_addr, global uint32_t *available_addr,
    }
 
    if (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) {
-      vk_write_query(dst, 1, flags, available);
+      vk_write_query(dst,
+                     query_type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT
+                        ? 2 : 1,
+                     flags, available);
    }
 }
 

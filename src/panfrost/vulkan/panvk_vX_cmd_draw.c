@@ -1079,6 +1079,9 @@ panvk_per_arch(cmd_prepare_draw_sysvals)(struct panvk_cmd_buffer *cmdbuf,
                    cmdbuf->state.gfx.poly.vp_addr);
     set_gfx_sysval(cmdbuf, dirty_sysvals, poly.geometry_params,
                    cmdbuf->state.gfx.poly.gp_addr);
+   /* LOCAL (Valkyrie, RP4-71): transformFeedbackRasterizationStreamSelect */
+   set_gfx_sysval(cmdbuf, dirty_sysvals, poly.rasterization_stream,
+                  cmdbuf->vk.dynamic_graphics_state.rs.rasterization_stream);
 
    if (dyn_gfx_state_dirty(cmdbuf, IA_PRIMITIVE_TOPOLOGY) ||
        dyn_gfx_state_dirty(cmdbuf, RS_PROVOKING_VERTEX)) {

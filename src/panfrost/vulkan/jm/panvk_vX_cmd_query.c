@@ -181,8 +181,8 @@ panvk_per_arch(CmdBeginQueryIndexedEXT)(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(panvk_query_pool, pool, queryPool);
    const uint32_t n_views = query_view_count(cmd);
 
-   /* TODO: transform feedback */
-   assert(index == 0);
+   assert(index == 0 ||
+          pool->vk.query_type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT);
 
    bool had_batch;
    struct panvk_batch *batch = open_batch(cmd, &had_batch);
@@ -213,6 +213,23 @@ panvk_per_arch(CmdBeginQueryIndexedEXT)(VkCommandBuffer commandBuffer,
       }
       break;
    }
+#if PAN_ARCH == 9
+   /* LOCAL (Valkyrie, RP4-71): libpoly's pre-GS program of each draw adds
+    * to the two counters (32-bit adds into the low words). */
+   case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT: {
+      assert(index < 4);
+      for (unsigned i = 0; i < pool->reports_per_query; i++) {
+         panvk_emit_write_job(cmd, batch, MALI_WRITE_VALUE_TYPE_IMMEDIATE_64,
+                              report_addr +
+                                 i * sizeof(struct panvk_query_report),
+                              0);
+      }
+      /* The next pre-GS program waits on the reset. */
+      batch->jm_xfb_last_job = batch->vtc_jc.job_index;
+      cmd->state.gfx.xfb.query[index] = report_addr;
+      break;
+   }
+#endif
    default:
       UNREACHABLE("Unsupported query type");
    }
@@ -231,8 +248,8 @@ panvk_per_arch(CmdEndQueryIndexedEXT)(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(panvk_query_pool, pool, queryPool);
    const uint32_t n_views = query_view_count(cmd);
 
-   /* TODO: transform feedback */
-   assert(index == 0);
+   assert(index == 0 ||
+          pool->vk.query_type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT);
 
    bool end_sync = cmd->cur_batch != NULL;
 
@@ -251,6 +268,11 @@ panvk_per_arch(CmdEndQueryIndexedEXT)(VkCommandBuffer commandBuffer,
       gfx_state_set_dirty(cmd, OQ);
       break;
    }
+#if PAN_ARCH == 9
+   case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT:
+      cmd->state.gfx.xfb.query[index] = 0;
+      break;
+#endif
    default:
       UNREACHABLE("Unsupported query type");
    }

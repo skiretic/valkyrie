@@ -81,6 +81,10 @@ struct panvk_batch {
    /* LOCAL (Valkyrie V5): estimated tiler heap bytes the direct draws of
     * this batch need on v9, see jm_heap_bytes_per_vertex(). */
    uint64_t jm_heap_est;
+   /* LOCAL (Valkyrie, RP4-71): index in vtc_jc of the last job that reads
+    * or writes the transform feedback offsets (counter copies, pre-GS
+    * programs, byte-count draws), 0 = none: the next one depends on it. */
+   unsigned jm_xfb_last_job;
 };
 
 enum panvk_cmd_event_op_type {

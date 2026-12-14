@@ -76,6 +76,13 @@ panvk_per_arch(CreateQueryPool)(VkDevice _device,
       break;
    }
 #endif
+#if PAN_ARCH == 9
+   /* LOCAL (Valkyrie, RP4-71): primitives written, primitives needed. */
+   case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT: {
+      reports_per_query = 2;
+      break;
+   }
+#endif
    default:
       UNREACHABLE("Unsupported query type");
    }
@@ -295,6 +302,15 @@ panvk_per_arch(GetQueryPoolResults)(VkDevice _device, VkQueryPool queryPool,
             break;
          }
 #endif
+#if PAN_ARCH == 9
+         case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT: {
+            if (write_results) {
+               cpu_write_query_result(dst, 0, flags, src[0].value);
+               cpu_write_query_result(dst, 1, flags, src[1].value);
+            }
+            break;
+         }
+#endif
          default:
             UNREACHABLE("Unsupported query type");
          }
@@ -303,8 +319,12 @@ panvk_per_arch(GetQueryPoolResults)(VkDevice _device, VkQueryPool queryPool,
       if (!write_results)
          status = VK_NOT_READY;
 
+      /* LOCAL (Valkyrie, RP4-71): availability follows the results. */
+      const unsigned avail_idx =
+         pool->vk.query_type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT
+            ? 2 : 1;
       if (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT)
-         cpu_write_query_result(dst, 1, flags, available);
+         cpu_write_query_result(dst, avail_idx, flags, available);
    }
 
    return status;
