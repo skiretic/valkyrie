@@ -2036,6 +2036,10 @@ jm_draw_vertex_split(const struct panvk_cmd_buffer *cmdbuf, bool indexed,
 }
 #endif
 
+static unsigned padded_vertex_count(struct panvk_cmd_buffer *cmdbuf,
+                                    uint32_t vertex_count,
+                                    uint32_t instance_count);
+
 #if PAN_ARCH == 9
 /* LOCAL (Valkyrie): geometry shaders on the v9 job manager.
  *
@@ -2520,7 +2524,13 @@ jm_launch_gs(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw,
 
    draw->info = rast;
    draw->vertex_range = rast.vertex.count;
-   draw->padded_vertex_count = rast.vertex.count;
+   /* LOCAL (Valkyrie, RP4-71): instanced IDVS needs each instance on its
+    * own position cache lines (padded_vertex_count()); with 3 vertices per
+    * instance (static per-primitive GS shapes) lanes of neighbouring
+    * instances mixed up, which XFB of triangle strips showed
+    * (dEQP-VK.transform_feedback.simple.winding_triangle_strip_12). */
+   draw->padded_vertex_count =
+      padded_vertex_count(cmdbuf, rast.vertex.count, rast.instance.count);
 
    *dep = job;
    if (!rast.vertex.count || !rast.instance.count)
