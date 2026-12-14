@@ -1648,6 +1648,17 @@ bi_emit_intrinsic(bi_builder *b, nir_intrinsic_instr *instr)
       if (b->shader->nir->info.fs.untyped_color_outputs)
          regfmt = BI_REGISTER_FORMAT_AUTO;
 
+      /* On Valhall, let the blend descriptor's format pick the 32-bit type.
+       * The bits of a 32-bit output then reach the render target unchanged
+       * when the output's base type does not match the attachment's (a
+       * float output into an R32G32B32A32_UINT target, as Cemu does), the
+       * way other drivers behave. With a typed register format the hardware
+       * converts by value (float -> uint) and writes zeros instead. When the
+       * types match, AUTO selects the same conversion as the typed format.
+       */
+      if (b->shader->arch >= 9 && size == 32)
+         regfmt = BI_REGISTER_FORMAT_AUTO;
+
       /* If we have more than one color target, explicit copy since BLEND
        * inputs are precoloured to R0-R3.
        *

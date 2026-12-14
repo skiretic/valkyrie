@@ -101,6 +101,9 @@ struct panvk_cmd_buffer {
    struct panvk_pool desc_pool;
    struct panvk_pool varying_pool;
    struct panvk_pool tls_pool;
+   /* LOCAL (Valkyrie): bit N set = a batch uses device->shared_tls.bos[N],
+    * which the submit path then lists. */
+   uint32_t shared_tls_mask;
    struct list_head batches;
    struct list_head push_sets;
    struct panvk_batch *cur_batch;

@@ -36,6 +36,8 @@
 #include "vk_format.h"
 #include "vk_synchronization.h"
 
+#include "util/u_debug.h"
+
 static VkResult
 panvk_cmd_prepare_fragment_job(struct panvk_cmd_buffer *cmdbuf, uint64_t fbd)
 {
@@ -95,6 +97,55 @@ panvk_cmd_prepare_fragment_job(struct panvk_cmd_buffer *cmdbuf, uint64_t fbd)
    return VK_SUCCESS;
 }
 
+/* LOCAL (Valkyrie, RP4-78 MK8): the stack of a batch comes from the device
+ * BO of its stack size class (see panvk_device::shared_tls), not from a
+ * new BO per batch. thread_size is the per-thread stack size the batch's
+ * LOCAL_STORAGE descriptor gets, total_size the whole buffer for that size.
+ * Returns 0 when the caller should fall back to the per-command-buffer
+ * pool: no class for that size, or a class too big to keep for the life
+ * of the device, or the BO could not be created. */
+#define PANVK_SHARED_TLS_MAX_BO_SIZE (256u * 1024 * 1024)
+
+DEBUG_GET_ONCE_BOOL_OPTION(no_shared_tls, "PANVK_NO_SHARED_TLS", false)
+
+static uint64_t
+cmd_get_shared_tls(struct panvk_cmd_buffer *cmdbuf, unsigned thread_size,
+                   unsigned total_size)
+{
+   struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+
+   /* Test knob: PANVK_NO_SHARED_TLS=1 restores the per-batch BOs. */
+   if (debug_get_option_no_shared_tls())
+      return 0;
+
+   /* pan_emit_tls() programs tls_size_log2 = pan_get_stack_shift(size), so
+    * every batch of one class uses the same per-thread stride. */
+   unsigned shift = pan_get_stack_shift(thread_size);
+   if (shift >= PANVK_SHARED_TLS_CLASSES ||
+       total_size > PANVK_SHARED_TLS_MAX_BO_SIZE)
+      return 0;
+
+   simple_mtx_lock(&dev->shared_tls.lock);
+   struct panvk_priv_bo *bo = dev->shared_tls.bos[shift];
+   if (!bo) {
+      VkResult result = panvk_priv_bo_create(
+         dev, total_size,
+         panvk_device_adjust_bo_flags(dev, PAN_KMOD_BO_FLAG_NO_MMAP),
+         VK_SYSTEM_ALLOCATION_SCOPE_DEVICE, "Shared TLS", &bo);
+      if (result != VK_SUCCESS)
+         bo = NULL;
+      dev->shared_tls.bos[shift] = bo;
+   }
+   simple_mtx_unlock(&dev->shared_tls.lock);
+
+   if (!bo)
+      return 0;
+
+   assert(pan_kmod_bo_size(bo->bo) >= total_size);
+   cmdbuf->shared_tls_mask |= BITFIELD_BIT(shift);
+   return bo->addr.dev;
+}
+
 void
 panvk_per_arch(cmd_close_batch)(struct panvk_cmd_buffer *cmdbuf)
 {
@@ -145,7 +196,10 @@ panvk_per_arch(cmd_close_batch)(struct panvk_cmd_buffer *cmdbuf)
       unsigned size = pan_get_total_stack_size(batch->tlsinfo.tls.size,
                                                thread_tls_alloc, core_id_range);
       batch->tlsinfo.tls.ptr =
-         panvk_cmd_alloc_dev_mem(cmdbuf, tls, size, 4096).gpu;
+         cmd_get_shared_tls(cmdbuf, batch->tlsinfo.tls.size, size);
+      if (!batch->tlsinfo.tls.ptr)
+         batch->tlsinfo.tls.ptr =
+            panvk_cmd_alloc_dev_mem(cmdbuf, tls, size, 4096).gpu;
    }
 
    if (batch->tlsinfo.wls.size) {
@@ -877,6 +931,7 @@ panvk_reset_cmdbuf(struct vk_command_buffer *vk_cmdbuf,
 
    panvk_pool_reset(&cmdbuf->desc_pool);
    panvk_pool_reset(&cmdbuf->tls_pool);
+   cmdbuf->shared_tls_mask = 0;
    panvk_pool_reset(&cmdbuf->varying_pool);
    panvk_cmd_buffer_obj_list_reset(cmdbuf, push_sets);
 
