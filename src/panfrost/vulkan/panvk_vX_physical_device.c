@@ -59,7 +59,7 @@ panvk_per_arch(get_physical_device_extensions)(
       .KHR_depth_clamp_zero_one = true,
       .KHR_depth_stencil_resolve = true,
       .KHR_device_group = true,
-      .KHR_draw_indirect_count = PAN_ARCH >= 10,
+      .KHR_draw_indirect_count = PAN_ARCH >= 9, /* v9: RP4-71 */
       .KHR_driver_properties = true,
       .KHR_dynamic_rendering = true,
       .KHR_dynamic_rendering_local_read = true,
@@ -340,7 +340,7 @@ panvk_per_arch(get_physical_device_features)(
       .textureCompressionASTC_LDR = has_texture_compression_astc_ldr(device),
       .textureCompressionBC = has_texture_compression_bc(device),
       .occlusionQueryPrecise = true,
-      .pipelineStatisticsQuery = false,
+      .pipelineStatisticsQuery = PAN_ARCH == 9, /* v9: RP4-71 */
       /* On v13+, the hardware isn't speculatively referencing to invalid
          indices anymore. */
       /* LOCAL (Valkyrie): on v9 the vertex guard keeps side effects to the
@@ -380,7 +380,7 @@ panvk_per_arch(get_physical_device_features)(
       .sparseResidency16Samples = false,
       .sparseResidencyAliased = false, /* https://gitlab.freedesktop.org/panfrost/mesa/-/issues/237 */
       .variableMultisampleRate = false,
-      .inheritedQueries = false,
+      .inheritedQueries = PAN_ARCH == 9, /* v9: secondaries replay into the primary (RP4-71) */
 
       /* Vulkan 1.1 */
       .storageBuffer16BitAccess = true,
@@ -398,7 +398,7 @@ panvk_per_arch(get_physical_device_features)(
 
       /* Vulkan 1.2 */
       .samplerMirrorClampToEdge = true,
-      .drawIndirectCount = PAN_ARCH >= 10,
+      .drawIndirectCount = PAN_ARCH >= 9, /* v9: predicate kernel, RP4-71 */
       .storageBuffer8BitAccess = true,
       .uniformAndStorageBuffer8BitAccess = true,
       .storagePushConstant8 = true,

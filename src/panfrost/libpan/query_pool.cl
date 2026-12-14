@@ -141,6 +141,11 @@ panlib_copy_query_result(uint64_t pool_addr, global uint32_t *available_addr,
       case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT:
          vk_write_query(dst, 0, flags, report_addr[0]);
          break;
+      /* LOCAL (Valkyrie, RP4-71): one report per statistic, in bit order */
+      case VK_QUERY_TYPE_PIPELINE_STATISTICS:
+         for (uint32_t r = 0; r < report_count; r++)
+            vk_write_query(dst, r, flags, report_addr[r]);
+         break;
       default:
          UNREACHABLE("Unsupported query type");
          break;
@@ -149,8 +154,11 @@ panlib_copy_query_result(uint64_t pool_addr, global uint32_t *available_addr,
 
    if (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) {
       vk_write_query(dst,
-                     query_type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT
-                        ? 2 : 1,
+                     query_type == VK_QUERY_TYPE_PIPELINE_STATISTICS
+                        ? report_count
+                     : query_type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT
+                        ? 2
+                        : 1,
                      flags, available);
    }
 }
@@ -175,5 +183,26 @@ panlib_clear_query_result(uint64_t pool_addr, global uint32_t *available_addr,
    for (uint32_t i = 0; i < report_count; i++)
       report_addr[i] = 0;
 }
+
+#if PAN_ARCH == 9
+/* LOCAL (Valkyrie, RP4-71): fragment shader invocations of a pipeline
+ * statistics query while an occlusion query owns the occlusion counter:
+ * snapshot the counter when the two start to overlap, add what it counted
+ * since then when they stop. */
+KERNEL(1)
+panlib_jm_oq_snapshot(global uint64_t *snap, global uint64_t *oq)
+{
+   *snap = *oq;
+}
+
+KERNEL(1)
+panlib_jm_oq_delta(global uint32_t *fs, global uint64_t *oq,
+                   global uint64_t *snap)
+{
+   const uint64_t now = *oq, then = *snap;
+   if (now > then)
+      *fs += (uint32_t)(now - then);
+}
+#endif
 
 #endif

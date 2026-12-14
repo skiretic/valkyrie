@@ -201,8 +201,39 @@ struct panvk_cmd_buffer {
        * cmd_close_batch() clears it. PANVK_DEBUG=no_copy_fold turns it
        * off. */
       bool jm_compute_open;
+
+      /* LOCAL (Valkyrie, RP4-71): the pipeline statistics query that is
+       * active, if any: the reports of its first query (one 64-bit report
+       * per statistic, in bit order) and its statistics. fs_oq: the
+       * fragment shader invocations report is the occlusion counter
+       * (state.gfx.occlusion_query), because no occlusion query is active.
+       * Secondaries are replayed into the primary (vk_cmd_queue), so this
+       * also covers inherited queries. */
+      struct {
+         uint64_t addr;
+         VkQueryPipelineStatisticFlags flags;
+         bool fs_oq;
+         /* While an occlusion query owns the counter: its report, and a
+          * snapshot of it taken when the overlap began (0 = none). */
+         uint64_t oq_src, oq_snap;
+      } jm_stats;
    } state;
 };
+
+/* Address of the report of one pipeline statistic of the active query, or 0
+ * if it is not counted. */
+static inline uint64_t
+panvk_cmd_jm_stat_addr(const struct panvk_cmd_buffer *cmdbuf,
+                       VkQueryPipelineStatisticFlagBits bit)
+{
+   const VkQueryPipelineStatisticFlags flags = cmdbuf->state.jm_stats.flags;
+
+   if (!cmdbuf->state.jm_stats.addr || !(flags & bit))
+      return 0;
+
+   return cmdbuf->state.jm_stats.addr +
+          8 * __builtin_popcount(flags & (bit - 1));
+}
 
 /* Something was recorded that the next batch's vertex/tiler work may depend
  * on through fragment work of earlier batches. */
