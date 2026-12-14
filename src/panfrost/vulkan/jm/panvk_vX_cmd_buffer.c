@@ -151,6 +151,16 @@ panvk_per_arch(cmd_close_batch)(struct panvk_cmd_buffer *cmdbuf)
 {
    struct panvk_batch *batch = cmdbuf->cur_batch;
 
+#if PAN_ARCH == 9
+   /* LOCAL (Valkyrie, valkyrie-perf2): see state.jm_merge. A lazy fragment
+    * -> vertex dependency resolved in a merged batch waited only for the
+    * fragment work before the batch, not for the batch's own earlier passes:
+    * the next batch waits for all of it. */
+   cmdbuf->state.jm_merge.open = false;
+   if (batch && cmdbuf->state.jm_merge.merged)
+      panvk_cmd_jm_add_frag_dep(cmdbuf);
+#endif
+
    if (!batch)
       return;
 
@@ -486,6 +496,11 @@ panvk_per_arch(cmd_open_batch)(struct panvk_cmd_buffer *cmdbuf)
    assert(cmdbuf->cur_batch);
    cmdbuf->cur_batch->no_frag_dep = cmdbuf->state.jm_no_frag_dep;
    cmdbuf->state.jm_no_frag_dep = true;
+#if PAN_ARCH == 9
+   cmdbuf->state.jm_merge.merged = false;
+   cmdbuf->state.jm_merge.written_prev = 0;
+   cmdbuf->state.jm_merge.written_cur = 0;
+#endif
    return cmdbuf->cur_batch;
 }
 
@@ -937,11 +952,71 @@ barrier_frag_to_vtc_kind(const VkDependencyInfo *info)
    return kind;
 }
 
+#if PAN_ARCH == 9
+/* LOCAL (Valkyrie, valkyrie-perf2): can a barrier between two render passes
+ * stay inside a merged batch (see state.jm_merge)? Only global memory
+ * barriers from attachment accesses to the stages of a draw qualify: tile
+ * order keeps attachment accesses of later draws after earlier ones, and
+ * jm_merge_draw_hazard() catches shader reads of written attachments. */
+static bool
+jm_merge_barrier_ok(const VkDependencyInfo *info)
+{
+   if (info->bufferMemoryBarrierCount || info->imageMemoryBarrierCount ||
+       barrier_frag_to_vtc_kind(info) == PANVK_FRAG_DEP_NOW)
+      return false;
+
+   for (uint32_t i = 0; i < info->memoryBarrierCount; i++) {
+      const VkMemoryBarrier2 *b = &info->pMemoryBarriers[i];
+      VkPipelineStageFlags2 src = vk_expand_src_stage_flags2(b->srcStageMask);
+      VkPipelineStageFlags2 dst = vk_expand_dst_stage_flags2(b->dstStageMask);
+
+      if (src & ~(VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT |
+                  VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                  VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+                  VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT))
+         return false;
+
+      if (b->srcAccessMask &
+          ~(VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+            VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+            VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+            VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT))
+         return false;
+
+      if (dst & ~(PANVK_PRERAST_SHADER_STAGES |
+                  VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                  VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                  VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+                  VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+                  VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT))
+         return false;
+   }
+
+   return true;
+}
+#endif
+
 VKAPI_ATTR void VKAPI_CALL
 panvk_per_arch(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
                                     const VkDependencyInfo *pDependencyInfo)
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+
+#if PAN_ARCH == 9
+   /* LOCAL (Valkyrie, valkyrie-perf2): between two passes that may merge. */
+   if (cmdbuf->state.jm_merge.open) {
+      if (jm_merge_barrier_ok(pDependencyInfo)) {
+         VALK_STAT_ADD(barriers, 1);
+         if (barrier_frag_to_vtc_kind(pDependencyInfo) ==
+             PANVK_FRAG_DEP_LAZY) {
+            VALK_STAT_ADD(dep_lazy, 1);
+            cmdbuf->state.jm_vs_frag_dep = true;
+         }
+         return;
+      }
+      panvk_per_arch(cmd_close_batch)(cmdbuf);
+   }
+#endif
 
 #if PAN_ARCH == 9
    VkImageAspectFlags roa_aspects;
@@ -1131,6 +1206,7 @@ panvk_per_arch(BeginCommandBuffer)(VkCommandBuffer commandBuffer,
    /* Work submitted before this command buffer is unknown here. */
    panvk_cmd_jm_add_frag_dep(cmdbuf);
    cmdbuf->state.jm_vs_frag_dep = false;
+   memset(&cmdbuf->state.jm_merge, 0, sizeof(cmdbuf->state.jm_merge));
    cmdbuf->one_time_submit =
       pBeginInfo->flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 

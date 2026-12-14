@@ -134,6 +134,45 @@ struct panvk_cmd_buffer {
 
       /* Picks the tiler heap of the next batch that tiles. */
       uint32_t jm_tiler_heap_idx;
+
+      /* LOCAL (Valkyrie, valkyrie-perf2): render-pass merge (v9). Cemu ends
+       * its LOAD/STORE pass after almost every draw and puts a barrier from
+       * the attachment outputs to the next pass's shaders and tests between
+       * the two, so every draw became a batch with its own vertex/tiler and
+       * fragment job that loaded and stored the whole framebuffer. When the
+       * next pass uses the same attachments with LOAD/STORE and only such
+       * barriers come in between, the pass continues the open batch
+       * instead (CmdEndRendering2KHR leaves it open, CmdBeginRendering takes
+       * it). Tile order keeps the attachment accesses ordered; a draw whose
+       * shaders may read an attachment written by an earlier pass of the
+       * batch (texture descriptors in its bound sets, untracked memory
+       * reads) splits the batch first. PANVK_DEBUG=no_rp_merge turns it
+       * off. */
+      struct panvk_cmd_buffer_jm_merge_state {
+         /* cur_batch belongs to the last ended pass and may continue. Any
+          * cmd_close_batch() clears it. */
+         bool open;
+         /* The last pass's rendering info passed jm_merge_sig(). */
+         bool sig_valid;
+         /* cur_batch holds more than one pass. */
+         bool merged;
+         /* Attachments written by draws of cur_batch: bits 0-7 colour
+          * targets, 8 depth, 9 stencil. prev = by earlier passes of the
+          * batch, cur = by the current pass. */
+         uint16_t written_prev, written_cur;
+         struct panvk_jm_merge_sig {
+            VkRect2D area;
+            VkRenderingFlags flags;
+            uint32_t color_count;
+            struct panvk_jm_merge_att {
+               VkImageView view;
+               VkImageLayout layout;
+               VkAttachmentLoadOp load;
+               VkAttachmentStoreOp store;
+               VkRenderingAttachmentFlagsKHR att_flags;
+            } att[MAX_RTS + 2];
+         } sig;
+      } jm_merge;
    } state;
 };
 
@@ -189,6 +228,16 @@ struct panvk_batch *
    panvk_per_arch(cmd_open_batch)(struct panvk_cmd_buffer *cmdbuf);
 
 void panvk_per_arch(cmd_close_batch)(struct panvk_cmd_buffer *cmdbuf);
+
+/* LOCAL (Valkyrie, valkyrie-perf2): close the batch a render-pass merge
+ * left open, before anything that would add jobs to the current batch
+ * outside a render pass. See panvk_cmd_buffer::state.jm_merge. */
+static inline void
+panvk_cmd_jm_merge_flush(struct panvk_cmd_buffer *cmdbuf)
+{
+   if (cmdbuf->state.jm_merge.open)
+      panvk_per_arch(cmd_close_batch)(cmdbuf);
+}
 
 VkResult panvk_per_arch(cmd_alloc_fb_desc)(struct panvk_cmd_buffer *cmdbuf);
 

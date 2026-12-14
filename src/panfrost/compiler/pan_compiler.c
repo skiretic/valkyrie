@@ -285,6 +285,46 @@ pan_nir_reads_ordered_mem(nir_shader *s)
    return false;
 }
 
+/* LOCAL (Valkyrie, valkyrie-perf2): can the shader read memory other than
+ * through texture descriptors (tex instructions, image intrinsics, texture
+ * loads) or the tile buffer? Such reads (storage/global memory, anything
+ * unknown) cannot be matched against images by the JM render-pass merge, see
+ * jm/panvk_vX_cmd_draw.c:jm_merge_draw_hazard(). Conservative: every
+ * non-reorderable load that is not one of the above counts. */
+static bool
+pan_nir_reads_untracked_mem(nir_shader *s)
+{
+   nir_foreach_function_impl(impl, s) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            const nir_intrinsic_info *ii = &nir_intrinsic_infos[intr->intrinsic];
+            if (!(ii->flags & NIR_INTRINSIC_CAN_ELIMINATE) ||
+                (ii->flags & NIR_INTRINSIC_CAN_REORDER))
+               continue;
+
+            if (!strncmp(ii->name, "image_", 6) ||
+                !strncmp(ii->name, "bindless_image_", 15))
+               continue;
+
+            switch (intr->intrinsic) {
+            case nir_intrinsic_load_tex_pan:
+            case nir_intrinsic_load_tile_pan:
+            case nir_intrinsic_load_tile_res_pan:
+               continue;
+            default:
+               return true;
+            }
+         }
+      }
+   }
+
+   return false;
+}
+
 void
 pan_shader_update_info(struct pan_shader_info *info, nir_shader *s,
                        unsigned arch)
@@ -379,6 +419,7 @@ pan_shader_update_info(struct pan_shader_info *info, nir_shader *s,
     * varying), and a texture fetch that only feeds gl_Position lives in the
     * position variant alone. Callers zero the info struct. */
    info->reads_ordered_mem |= pan_nir_reads_ordered_mem(s);
+   info->reads_untracked_mem |= pan_nir_reads_untracked_mem(s);
    info->ubo_count = s->info.num_ubos;
 
    info->sampler_count = info->texture_count =

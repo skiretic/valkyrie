@@ -77,6 +77,10 @@ query_view_count(const struct panvk_cmd_buffer *cmd)
 static struct panvk_batch *
 open_batch(struct panvk_cmd_buffer *cmd, bool *had_batch)
 {
+   /* LOCAL (Valkyrie, valkyrie-perf2): not into a pass left open for a
+    * render-pass merge. */
+   panvk_cmd_jm_merge_flush(cmd);
+
    bool res = cmd->cur_batch != NULL;
 
    if (!res)

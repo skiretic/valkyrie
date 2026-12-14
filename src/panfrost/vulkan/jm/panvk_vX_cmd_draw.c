@@ -2722,6 +2722,244 @@ jm_index_range_cmd(struct panvk_cmd_buffer *cmdbuf,
 }
 #endif
 
+#if PAN_ARCH == 9
+/* LOCAL (Valkyrie, valkyrie-perf2): render-pass merge, see
+ * panvk_cmd_buffer::state.jm_merge. */
+#define JM_MERGE_Z_BIT  BITFIELD_BIT(MAX_RTS)
+#define JM_MERGE_S_BIT  BITFIELD_BIT(MAX_RTS + 1)
+
+static bool
+jm_merge_att_sig(const VkRenderingAttachmentInfo *att,
+                 struct panvk_jm_merge_att *out)
+{
+   if (!att || att->imageView == VK_NULL_HANDLE)
+      return true;
+
+   if (att->resolveMode != VK_RESOLVE_MODE_NONE)
+      return false;
+
+   vk_foreach_struct_const(stype, ext, att->pNext) {
+      if (stype != VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_FLAGS_INFO_KHR)
+         return false;
+      out->att_flags =
+         ((const VkRenderingAttachmentFlagsInfoKHR *)ext)->flags;
+   }
+
+   out->view = att->imageView;
+   out->layout = att->imageLayout;
+   out->load = att->loadOp;
+   out->store = att->storeOp;
+   return true;
+}
+
+/* Fills sig and returns true if a pass with this rendering info can be
+ * merged with the pass before or after it: one layer, no multiview, no
+ * resolves, nothing chained we do not compare. */
+static bool
+jm_merge_sig(const struct panvk_cmd_buffer *cmdbuf,
+             const VkRenderingInfo *info, struct panvk_jm_merge_sig *sig)
+{
+   memset(sig, 0, sizeof(*sig));
+
+   if (PANVK_DEBUG(NO_RP_MERGE) ||
+       cmdbuf->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
+       info->pNext || info->layerCount != 1 || info->viewMask ||
+       info->colorAttachmentCount > MAX_RTS ||
+       (info->flags &
+        ~(VK_RENDERING_LOCAL_READ_CONCURRENT_ACCESS_CONTROL_BIT_KHR |
+          VK_RENDERING_ENABLE_LEGACY_DITHERING_BIT_EXT)))
+      return false;
+
+   sig->area = info->renderArea;
+   sig->flags = info->flags;
+   sig->color_count = info->colorAttachmentCount;
+
+   for (uint32_t i = 0; i < info->colorAttachmentCount; i++) {
+      if (!jm_merge_att_sig(&info->pColorAttachments[i], &sig->att[i]))
+         return false;
+   }
+
+   return jm_merge_att_sig(info->pDepthAttachment, &sig->att[MAX_RTS]) &&
+          jm_merge_att_sig(info->pStencilAttachment, &sig->att[MAX_RTS + 1]);
+}
+
+/* CmdBeginRendering: continue the batch the previous pass left open if this
+ * pass renders to the same attachments, loads all of them, and the previous
+ * pass stored all of them. */
+static bool
+jm_merge_try(struct panvk_cmd_buffer *cmdbuf, const VkRenderingInfo *info)
+{
+   struct panvk_cmd_buffer_jm_merge_state *m = &cmdbuf->state.jm_merge;
+   struct panvk_jm_merge_sig sig;
+
+   if (!m->open || !m->sig_valid || !cmdbuf->cur_batch ||
+       !jm_merge_sig(cmdbuf, info, &sig))
+      return false;
+
+   if (sig.area.offset.x != m->sig.area.offset.x ||
+       sig.area.offset.y != m->sig.area.offset.y ||
+       sig.area.extent.width != m->sig.area.extent.width ||
+       sig.area.extent.height != m->sig.area.extent.height ||
+       sig.flags != m->sig.flags || sig.color_count != m->sig.color_count)
+      return false;
+
+   for (uint32_t i = 0; i < ARRAY_SIZE(sig.att); i++) {
+      const struct panvk_jm_merge_att *a = &sig.att[i], *b = &m->sig.att[i];
+
+      if (a->view != b->view || a->layout != b->layout ||
+          a->att_flags != b->att_flags)
+         return false;
+
+      if (a->view && (a->load != VK_ATTACHMENT_LOAD_OP_LOAD ||
+                      b->store != VK_ATTACHMENT_STORE_OP_STORE))
+         return false;
+   }
+
+   m->open = false;
+   m->merged = true;
+   m->written_prev |= m->written_cur;
+   m->written_cur = 0;
+   m->sig = sig;
+   cmdbuf->state.gfx.render.flags = info->flags;
+   VALK_STAT_ADD(rp_merges, 1);
+   return true;
+}
+
+static const struct vk_image *
+jm_merge_att_image(const struct panvk_image_view *iview)
+{
+   return iview ? iview->vk.image : NULL;
+}
+
+/* Can this draw read an attachment that an earlier pass of the merged batch
+ * wrote? Only reads through texture descriptors of the bound sets can be
+ * checked; anything else (storage/global loads, descriptor buffers, sets
+ * that may still change, a GS, descriptors of unknown views) counts as yes. */
+static bool
+jm_merge_draw_hazard(struct panvk_cmd_buffer *cmdbuf, uint32_t written)
+{
+   struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+   const struct panvk_rendering_state *render = &cmdbuf->state.gfx.render;
+   const struct panvk_descriptor_state *desc_state =
+      &cmdbuf->state.gfx.desc_state;
+   const struct panvk_shader_variant *vs = get_hw_vs(cmdbuf);
+   const struct panvk_shader_variant *fs =
+      cmdbuf->state.gfx.fs.shader
+         ? panvk_shader_only_variant(cmdbuf->state.gfx.fs.shader)
+         : NULL;
+   bool tex = false;
+
+   if (cmdbuf->state.gfx.gs.shader)
+      return true;
+
+   const struct panvk_shader_variant *shaders[] = {vs, fs};
+   for (unsigned i = 0; i < ARRAY_SIZE(shaders); i++) {
+      if (!shaders[i])
+         continue;
+      if (shaders[i]->info.reads_untracked_mem ||
+          shaders[i]->info.writes_global)
+         return true;
+      tex |= shaders[i]->info.reads_ordered_mem;
+   }
+
+   if (!tex)
+      return false;
+
+   if (desc_state->active_model != PANVK_DESCRIPTOR_MODEL_SETS)
+      return true;
+
+   const struct vk_image *imgs[MAX_RTS + 2];
+   unsigned n = 0;
+   u_foreach_bit(b, written) {
+      const struct vk_image *img =
+         b < MAX_RTS ? jm_merge_att_image(render->color_attachments.iviews[b])
+         : b == MAX_RTS ? jm_merge_att_image(render->z_attachment.iview)
+                        : jm_merge_att_image(render->s_attachment.iview);
+      if (img)
+         imgs[n++] = img;
+   }
+
+   if (!n)
+      return false;
+
+   bool hazard = false;
+   simple_mtx_lock(&dev->view_map.lock);
+   if (!dev->view_map.ht)
+      hazard = true;
+
+   for (unsigned s = 0; s < MAX_SETS && !hazard; s++) {
+      const struct panvk_descriptor_set *set = desc_state->sets[s];
+      if (!set || !set->desc_count)
+         continue;
+
+      if (!set->descs.host || (set->layout->flags &
+           VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT)) {
+         hazard = true;
+         break;
+      }
+
+      for (unsigned d = 0; d < set->desc_count && !hazard; d++) {
+         const uint32_t *w = (const uint32_t *)((const uint8_t *)set->descs.host +
+                                                d * PANVK_DESCRIPTOR_SIZE);
+         if ((w[0] & 0xf) != MALI_DESCRIPTOR_TYPE_TEXTURE)
+            continue;
+
+         uint64_t surfaces = w[4] | ((uint64_t)w[5] << 32);
+         const struct vk_image *img =
+            _mesa_hash_table_u64_search(dev->view_map.ht, surfaces);
+         if (!img) {
+            hazard = true;
+            break;
+         }
+         for (unsigned i = 0; i < n; i++) {
+            if (img == imgs[i])
+               hazard = true;
+         }
+      }
+   }
+   simple_mtx_unlock(&dev->view_map.lock);
+
+   return hazard;
+}
+
+/* Called before every draw: split the merged batch if the draw may read
+ * what an earlier pass of it wrote, then record what the draw writes. */
+static void
+jm_merge_before_draw(struct panvk_cmd_buffer *cmdbuf)
+{
+   struct panvk_cmd_buffer_jm_merge_state *m = &cmdbuf->state.jm_merge;
+
+   if (!cmdbuf->cur_batch)
+      return;
+
+   if (m->merged && m->written_prev &&
+       jm_merge_draw_hazard(cmdbuf, m->written_prev)) {
+      panvk_per_arch(cmd_close_batch)(cmdbuf);
+      panvk_per_arch(cmd_open_batch)(cmdbuf);
+      /* The draw reads what the closed batch's fragment job writes, maybe
+       * in its vertex shader. */
+      cmdbuf->cur_batch->no_frag_dep = false;
+      VALK_STAT_ADD(rp_merge_splits, 1);
+   }
+
+   if (cmdbuf->vk.dynamic_graphics_state.rs.rasterizer_discard_enable)
+      return;
+
+   uint32_t w = 0;
+   for (uint32_t i = 0; i < MAX_RTS; i++) {
+      if (cmdbuf->state.gfx.render.bound_attachments &
+          MESA_VK_RP_ATTACHMENT_COLOR_BIT(i))
+         w |= BITFIELD_BIT(i);
+   }
+   if (writes_depth(cmdbuf))
+      w |= JM_MERGE_Z_BIT;
+   if (writes_stencil(cmdbuf))
+      w |= JM_MERGE_S_BIT;
+
+   m->written_cur |= w;
+}
+#endif
+
 static void
 panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
 {
@@ -2737,6 +2975,8 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
    if (!panvk_priv_mem_check_alloc(is_points ? vs->spds.pos_points
                                              : vs->spds.pos_triangles))
       return;
+
+   jm_merge_before_draw(cmdbuf);
 
    if (gs && draw->info.index.index_size && draw->info.index.restart_enable) {
       jm_draw_gs_indirect(cmdbuf, draw);
@@ -3311,6 +3551,8 @@ panvk_cmd_draw_indirect(struct panvk_cmd_buffer *cmdbuf,
                         struct panvk_draw_data *draw)
 {
 #if PAN_ARCH == 9
+   jm_merge_before_draw(cmdbuf);
+
    if (cmdbuf->state.gfx.gs.shader)
       jm_draw_gs_indirect(cmdbuf, draw);
    else
@@ -3886,6 +4128,13 @@ panvk_per_arch(CmdBeginRendering)(VkCommandBuffer commandBuffer,
    struct panvk_cmd_graphics_state *state = &cmdbuf->state.gfx;
    bool resuming = pRenderingInfo->flags & VK_RENDERING_RESUMING_BIT;
 
+#if PAN_ARCH == 9
+   if (!resuming && jm_merge_try(cmdbuf, pRenderingInfo)) {
+      state->render.in_render_pass = true;
+      return;
+   }
+#endif
+
    /* When resuming from a suspended pass, the state should be unchanged. */
    if (resuming && cmdbuf->cur_batch) {
       state->render.flags = pRenderingInfo->flags;
@@ -3901,6 +4150,11 @@ panvk_per_arch(CmdBeginRendering)(VkCommandBuffer commandBuffer,
       panvk_per_arch(cmd_init_render_state)(cmdbuf, pRenderingInfo);
       cmdbuf->state.gfx.render.fb.needs_load = !resuming;
       state->render.fb_barrier_roa = 0;
+#if PAN_ARCH == 9
+      cmdbuf->state.jm_merge.sig_valid =
+         !resuming &&
+         jm_merge_sig(cmdbuf, pRenderingInfo, &cmdbuf->state.jm_merge.sig);
+#endif
    }
 
    if (!cmdbuf->cur_batch)
@@ -3930,6 +4184,17 @@ panvk_per_arch(CmdEndRendering2KHR)(
          panvk_per_arch(cmd_alloc_fb_desc)(cmdbuf);
 
       cmdbuf->state.gfx.render.fb.needs_store = true;
+
+#if PAN_ARCH == 9
+      /* Leave the batch open: the next pass may continue it (see
+       * jm_merge_try()). Anything else closes it. */
+      if (cmdbuf->state.jm_merge.sig_valid && cmdbuf->cur_batch &&
+          !PANVK_DEBUG(NO_RP_MERGE)) {
+         cmdbuf->state.jm_merge.open = true;
+         VALK_STAT_ADD(rp_merge_ends, 1);
+         return;
+      }
+#endif
 
       panvk_per_arch(cmd_close_batch)(cmdbuf);
       cmdbuf->cur_batch = NULL;

@@ -26,6 +26,10 @@ panvk_per_arch(dispatch_precomp)(struct panvk_precomp_ctx *ctx,
 
    struct panvk_cmd_buffer *cmdbuf = ctx->cmdbuf;
 
+   /* LOCAL (Valkyrie, valkyrie-perf2): not into a pass left open for a
+    * render-pass merge. */
+   panvk_cmd_jm_merge_flush(cmdbuf);
+
    /* Make sure we have a batch opened to queue our COMPUTE job to. */
    if (!cmdbuf->cur_batch)
       panvk_per_arch(cmd_open_batch)(cmdbuf);

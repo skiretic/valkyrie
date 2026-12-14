@@ -306,6 +306,45 @@ create_ms_views(struct panvk_device *dev, struct panvk_image_view *view,
    }
 }
 
+#if PAN_ARCH == 9
+/* LOCAL (Valkyrie, valkyrie-perf2): add (or remove) the "surfaces" address
+ * of every texture descriptor of the view to the device view map, see
+ * panvk_device::view_map. */
+static void
+view_map_update(struct panvk_device *dev, struct panvk_image_view *view,
+                bool add)
+{
+   const struct mali_texture_packed *descs[PANVK_MAX_PLANES + 1];
+   unsigned n = 0;
+
+   for (unsigned i = 0; i < PANVK_MAX_PLANES; i++)
+      descs[n++] = &view->descs.tex[i];
+   descs[n++] = &view->descs.storage_tex;
+
+   simple_mtx_lock(&dev->view_map.lock);
+   if (add && !dev->view_map.ht)
+      dev->view_map.ht = _mesa_hash_table_u64_create(NULL);
+
+   for (unsigned i = 0; i < n && dev->view_map.ht; i++) {
+      const uint32_t *w = (const uint32_t *)descs[i];
+
+      if ((w[0] & 0xf) != MALI_DESCRIPTOR_TYPE_TEXTURE)
+         continue;
+
+      uint64_t surfaces = w[4] | ((uint64_t)w[5] << 32);
+      if (!surfaces)
+         continue;
+
+      if (add)
+         _mesa_hash_table_u64_insert(dev->view_map.ht, surfaces,
+                                     (void *)view->vk.image);
+      else
+         _mesa_hash_table_u64_remove(dev->view_map.ht, surfaces);
+   }
+   simple_mtx_unlock(&dev->view_map.lock);
+}
+#endif
+
 VKAPI_ATTR VkResult VKAPI_CALL
 panvk_per_arch(CreateImageView)(VkDevice _device,
                                 const VkImageViewCreateInfo *pCreateInfo,
@@ -432,6 +471,9 @@ panvk_per_arch(CreateImageView)(VkDevice _device,
       result = prepare_tex_descs(view);
       if (result != VK_SUCCESS)
          goto err_destroy_iview;
+#if PAN_ARCH == 9
+      view_map_update(device, view, true);
+#endif
    }
 
 #if PAN_ARCH < 9
@@ -466,6 +508,10 @@ panvk_per_arch(DestroyImageView)(VkDevice _device, VkImageView _view,
                                        pAllocator);
    }
 
+#if PAN_ARCH == 9
+   /* Before the payload memory can be reused by another view. */
+   view_map_update(device, view, false);
+#endif
    panvk_pool_free_mem(&view->mem);
    vk_image_view_destroy(&device->vk, pAllocator, &view->vk);
 }

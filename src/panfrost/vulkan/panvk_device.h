@@ -22,6 +22,7 @@
 #include "kmod/pan_kmod.h"
 #include "util/perf/u_trace.h"
 
+#include "util/hash_table.h"
 #include "util/simple_mtx.h"
 #include "util/u_call_once.h"
 #include "util/u_dynarray.h"
@@ -146,6 +147,16 @@ struct panvk_device {
       simple_mtx_t lock;
       struct panvk_priv_bo *bos[PANVK_SHARED_TLS_CLASSES];
    } shared_tls;
+
+   /* LOCAL (Valkyrie, valkyrie-perf2): texture descriptor "surfaces"
+    * address -> struct vk_image * of every live image view, so the JM
+    * render-pass merge can tell which image a descriptor in a bound set
+    * samples (see jm/panvk_vX_cmd_draw.c:jm_merge_draw_hazard()). The image
+    * pointer is only compared, never dereferenced. Created on first use. */
+   struct {
+      simple_mtx_t lock;
+      struct hash_table_u64 *ht;
+   } view_map;
 
    struct {
       bool initialized;
