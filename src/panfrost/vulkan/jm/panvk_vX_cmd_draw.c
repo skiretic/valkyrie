@@ -2358,6 +2358,10 @@ jm_gs_per_view(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw,
 }
 #endif
 
+#if PAN_ARCH == 9
+static void jm_merge_record_draw(struct panvk_cmd_buffer *cmdbuf);
+#endif
+
 static VkResult
 prepare_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
 {
@@ -2403,6 +2407,10 @@ prepare_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
       }
       batch->jm_heap_est += est;
    }
+
+   /* LOCAL (Valkyrie, valkyrie-60): record the draw in the batch it lands
+    * in, after the splits above (see jm_merge_record_draw()). */
+   jm_merge_record_draw(cmdbuf);
 
    /* LOCAL (Valkyrie, valkyrie-perf): a lazy fragment -> pre-rasterization
     * dependency becomes real for the first draw whose vertex or geometry
@@ -3081,6 +3089,42 @@ jm_merge_track_fs_reads(struct panvk_cmd_buffer *cmdbuf)
    simple_mtx_unlock(&dev->view_map.lock);
 }
 
+/* Records in the current batch what the draw writes (attachments) and what
+ * its fragment shader may read (copy merge). Called by
+ * jm_merge_before_draw() and again by prepare_draw() after its own batch
+ * splits (job-index limit, heap budget) and so for every draw that lands in
+ * a batch: each multi-draw-indirect command, each view of a multiview GS
+ * draw, and the draw after an end-of-draw split in jm_draw_indirect().
+ * Without that, open_batch() cleared the state and the rest of the draws
+ * went unrecorded in the new batch, which a later pass could merge into. */
+static void
+jm_merge_record_draw(struct panvk_cmd_buffer *cmdbuf)
+{
+   struct panvk_cmd_buffer_jm_merge_state *m = &cmdbuf->state.jm_merge;
+
+   if (!cmdbuf->cur_batch)
+      return;
+
+   if (!PANVK_DEBUG(NO_COPY_MERGE))
+      jm_merge_track_fs_reads(cmdbuf);
+
+   if (cmdbuf->vk.dynamic_graphics_state.rs.rasterizer_discard_enable)
+      return;
+
+   uint32_t w = 0;
+   for (uint32_t i = 0; i < MAX_RTS; i++) {
+      if (cmdbuf->state.gfx.render.bound_attachments &
+          MESA_VK_RP_ATTACHMENT_COLOR_BIT(i))
+         w |= BITFIELD_BIT(i);
+   }
+   if (writes_depth(cmdbuf))
+      w |= JM_MERGE_Z_BIT;
+   if (writes_stencil(cmdbuf))
+      w |= JM_MERGE_S_BIT;
+
+   m->written_cur |= w;
+}
+
 /* Called before every draw: split the merged batch if the draw may read
  * what an earlier pass of it wrote, then record what the draw writes. */
 static void
@@ -3101,24 +3145,7 @@ jm_merge_before_draw(struct panvk_cmd_buffer *cmdbuf)
       VALK_STAT_ADD(rp_merge_splits, 1);
    }
 
-   if (!PANVK_DEBUG(NO_COPY_MERGE))
-      jm_merge_track_fs_reads(cmdbuf);
-
-   if (cmdbuf->vk.dynamic_graphics_state.rs.rasterizer_discard_enable)
-      return;
-
-   uint32_t w = 0;
-   for (uint32_t i = 0; i < MAX_RTS; i++) {
-      if (cmdbuf->state.gfx.render.bound_attachments &
-          MESA_VK_RP_ATTACHMENT_COLOR_BIT(i))
-         w |= BITFIELD_BIT(i);
-   }
-   if (writes_depth(cmdbuf))
-      w |= JM_MERGE_Z_BIT;
-   if (writes_stencil(cmdbuf))
-      w |= JM_MERGE_S_BIT;
-
-   m->written_cur |= w;
+   jm_merge_record_draw(cmdbuf);
 }
 #endif
 
