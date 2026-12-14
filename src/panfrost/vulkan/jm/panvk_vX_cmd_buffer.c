@@ -852,28 +852,89 @@ dep_needs_frag_to_vtc_wait(VkPipelineStageFlags2 src_stages,
           (dst_stages & ~PANVK_FRAG_CHAIN_DST_STAGES);
 }
 
-static bool
-barrier_needs_frag_to_vtc_wait(const VkDependencyInfo *info)
+/* LOCAL (Valkyrie, valkyrie-perf): a dependency that dep_needs_frag_to_vtc_wait()
+ * flags can often wait lazily. When the only stages it orders in the
+ * vertex/tiler chain are the pre-rasterization shaders, and the only writes it
+ * makes visible are attachment writes, the chain only has to wait for the
+ * earlier fragment jobs if one of its shaders can read memory through a
+ * descriptor (textures, images, storage) or writes memory (WAR). Vertex
+ * input, index and indirect reads, and other writers (shader storage, transfer,
+ * host) keep the immediate wait. Cemu emits one such barrier between almost
+ * every pair of render passes (colour/depth output -> VS|GS|FS), and its vertex
+ * shaders only read vertex attributes and uniforms.
+ *
+ * Buffer and image barriers qualify like memory barriers only without a
+ * layout change or queue family transfer. */
+#define PANVK_PRERAST_SHADER_STAGES                                            \
+   (VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |                                    \
+    VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT |                      \
+    VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT |                   \
+    VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT)
+
+#define PANVK_LAZY_SRC_ACCESS                                                  \
+   (VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_INDEX_READ_BIT |      \
+    VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_2_UNIFORM_READ_BIT |    \
+    VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT | VK_ACCESS_2_SHADER_READ_BIT |     \
+    VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |                                    \
+    VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |                                   \
+    VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |                            \
+    VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |                           \
+    VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_HOST_READ_BIT |               \
+    VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |       \
+    VK_ACCESS_2_SHADER_STORAGE_READ_BIT)
+
+enum panvk_frag_dep_kind {
+   PANVK_FRAG_DEP_NONE,
+   PANVK_FRAG_DEP_LAZY,
+   PANVK_FRAG_DEP_NOW,
+};
+
+static enum panvk_frag_dep_kind
+dep_frag_to_vtc_kind(VkPipelineStageFlags2 src_stages,
+                     VkAccessFlags2 src_access,
+                     VkPipelineStageFlags2 dst_stages, bool transition)
 {
+   if (!dep_needs_frag_to_vtc_wait(src_stages, dst_stages))
+      return PANVK_FRAG_DEP_NONE;
+
+   dst_stages = vk_expand_dst_stage_flags2(dst_stages);
+   if (transition || PANVK_DEBUG(NO_LAZY_VS_DEP) ||
+       (dst_stages &
+        ~(PANVK_FRAG_CHAIN_DST_STAGES | PANVK_PRERAST_SHADER_STAGES)) ||
+       (src_access & ~PANVK_LAZY_SRC_ACCESS))
+      return PANVK_FRAG_DEP_NOW;
+
+   return PANVK_FRAG_DEP_LAZY;
+}
+
+static enum panvk_frag_dep_kind
+barrier_frag_to_vtc_kind(const VkDependencyInfo *info)
+{
+   enum panvk_frag_dep_kind kind = PANVK_FRAG_DEP_NONE;
+
    for (uint32_t i = 0; i < info->memoryBarrierCount; i++) {
       const VkMemoryBarrier2 *b = &info->pMemoryBarriers[i];
-      if (dep_needs_frag_to_vtc_wait(b->srcStageMask, b->dstStageMask))
-         return true;
+      kind = MAX2(kind, dep_frag_to_vtc_kind(b->srcStageMask, b->srcAccessMask,
+                                             b->dstStageMask, false));
    }
 
    for (uint32_t i = 0; i < info->bufferMemoryBarrierCount; i++) {
       const VkBufferMemoryBarrier2 *b = &info->pBufferMemoryBarriers[i];
-      if (dep_needs_frag_to_vtc_wait(b->srcStageMask, b->dstStageMask))
-         return true;
+      kind = MAX2(kind, dep_frag_to_vtc_kind(
+                           b->srcStageMask, b->srcAccessMask, b->dstStageMask,
+                           b->srcQueueFamilyIndex != b->dstQueueFamilyIndex));
    }
 
    for (uint32_t i = 0; i < info->imageMemoryBarrierCount; i++) {
       const VkImageMemoryBarrier2 *b = &info->pImageMemoryBarriers[i];
-      if (dep_needs_frag_to_vtc_wait(b->srcStageMask, b->dstStageMask))
-         return true;
+      kind = MAX2(kind, dep_frag_to_vtc_kind(
+                           b->srcStageMask, b->srcAccessMask, b->dstStageMask,
+                           b->oldLayout != b->newLayout ||
+                              b->srcQueueFamilyIndex !=
+                                 b->dstQueueFamilyIndex));
    }
 
-   return false;
+   return kind;
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -896,8 +957,16 @@ panvk_per_arch(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
    }
 #endif
 
-   if (barrier_needs_frag_to_vtc_wait(pDependencyInfo))
+   switch (barrier_frag_to_vtc_kind(pDependencyInfo)) {
+   case PANVK_FRAG_DEP_NOW:
       panvk_cmd_jm_add_frag_dep(cmdbuf);
+      break;
+   case PANVK_FRAG_DEP_LAZY:
+      cmdbuf->state.jm_vs_frag_dep = true;
+      break;
+   default:
+      break;
+   }
    /* Caches are flushed/invalidated at batch boundaries for now, nothing to do
     * for memory barriers assuming we implement barriers with the creation of a
     * new batch.
@@ -1056,6 +1125,7 @@ panvk_per_arch(BeginCommandBuffer)(VkCommandBuffer commandBuffer,
    vk_command_buffer_begin(&cmdbuf->vk, pBeginInfo);
    /* Work submitted before this command buffer is unknown here. */
    panvk_cmd_jm_add_frag_dep(cmdbuf);
+   cmdbuf->state.jm_vs_frag_dep = false;
    cmdbuf->one_time_submit =
       pBeginInfo->flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 

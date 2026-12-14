@@ -527,6 +527,8 @@ struct pan_shader_info {
    bool contains_barrier;
    bool separable;
    bool writes_global;
+   /* LOCAL (Valkyrie): see pan_nir_reads_ordered_mem() */
+   bool reads_ordered_mem;
    uint64_t outputs_written;
 
    /* Floating point controls that the driver should try to honour */

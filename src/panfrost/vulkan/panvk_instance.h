@@ -39,6 +39,7 @@ enum panvk_debug_flags {
    PANVK_DEBUG_NO_BATCH_OVERLAP = 1 << 21,
    PANVK_DEBUG_FB_BARRIER_PRIM = 1 << 22,
    PANVK_DEBUG_FLUSH_EVERY_JOB = 1 << 23,
+   PANVK_DEBUG_NO_LAZY_VS_DEP = 1 << 24,
 };
 
 extern uint64_t panvk_debug;

@@ -255,6 +255,36 @@ pan_lookup_pushed_imm(const struct pan_fau_layout *fau, uint32_t imm)
    return -1;
 }
 
+/* LOCAL (Valkyrie, valkyrie-perf): can the shader read memory that another
+ * stage may have written, i.e. sample a texture, load from an image, or load
+ * from storage/global memory? Uniform, push-constant, input and constant
+ * loads (CAN_REORDER intrinsics) do not count. The JM command buffer code uses
+ * it to skip a fragment -> vertex wait for pre-rasterization shaders that
+ * cannot see what the fragment work wrote (attachments). Conservative: any
+ * texture instruction and any non-reorderable load counts. */
+static bool
+pan_nir_reads_ordered_mem(nir_shader *s)
+{
+   nir_foreach_function_impl(impl, s) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_tex)
+               return true;
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+
+            const nir_intrinsic_info *ii =
+               &nir_intrinsic_infos[nir_instr_as_intrinsic(instr)->intrinsic];
+            if ((ii->flags & NIR_INTRINSIC_CAN_ELIMINATE) &&
+                !(ii->flags & NIR_INTRINSIC_CAN_REORDER))
+               return true;
+         }
+      }
+   }
+
+   return false;
+}
+
 void
 pan_shader_update_info(struct pan_shader_info *info, nir_shader *s,
                        unsigned arch)
@@ -345,6 +375,7 @@ pan_shader_update_info(struct pan_shader_info *info, nir_shader *s,
    if (arch >= 6 && arch < 9)
       info->attribute_count += BITSET_LAST_BIT(s->info.texture_buffers);
    info->writes_global = s->info.writes_memory;
+   info->reads_ordered_mem = pan_nir_reads_ordered_mem(s);
    info->ubo_count = s->info.num_ubos;
 
    info->sampler_count = info->texture_count =

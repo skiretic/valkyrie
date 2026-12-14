@@ -2360,6 +2360,18 @@ prepare_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
       }
       batch->jm_heap_est += est;
    }
+
+   /* LOCAL (Valkyrie, valkyrie-perf): a lazy fragment -> pre-rasterization
+    * dependency becomes real for the first draw whose vertex or geometry
+    * work can see what the earlier fragment jobs wrote, see
+    * panvk_cmd_buffer::state.jm_vs_frag_dep. The geometry path (and its
+    * software vertex shader) always counts. */
+   if (cmdbuf->state.jm_vs_frag_dep &&
+       (cmdbuf->state.gfx.gs.shader || vs->info.reads_ordered_mem ||
+        vs->info.writes_global)) {
+      batch->no_frag_dep = false;
+      cmdbuf->state.jm_vs_frag_dep = false;
+   }
 #endif
 
    if (fs_user_dirty(cmdbuf)) {

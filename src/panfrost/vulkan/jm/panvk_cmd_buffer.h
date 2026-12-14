@@ -121,6 +121,17 @@ struct panvk_cmd_buffer {
        * conservative value. */
       bool jm_no_frag_dep;
 
+      /* LOCAL (Valkyrie, valkyrie-perf): a barrier recorded earlier in this
+       * command buffer orders attachment writes of fragment work before the
+       * pre-rasterization shader stages, and no batch has waited for that
+       * fragment work since. The first draw whose vertex or geometry shader
+       * can read such memory (see pan_shader_info::reads_ordered_mem) or
+       * writes memory turns it into a real dependency of its batch
+       * (batch->no_frag_dep = false); draws whose shaders cannot see the
+       * attachments overlap the earlier fragment jobs. See
+       * CmdPipelineBarrier2. */
+      bool jm_vs_frag_dep;
+
       /* Picks the tiler heap of the next batch that tiles. */
       uint32_t jm_tiler_heap_idx;
    } state;
