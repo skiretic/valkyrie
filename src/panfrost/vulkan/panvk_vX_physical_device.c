@@ -1357,8 +1357,12 @@ panvk_per_arch(get_physical_device_properties)(
 
       /* VK_EXT_provoking_vertex */
       .provokingVertexModePerPipeline = false,
-      .transformFeedbackPreservesTriangleFanProvokingVertex =
-         PAN_ARCH == 9 && !PANVK_DEBUG(NO_XFB),
+      /* LOCAL (Valkyrie, RP4-71): the XFB passthrough GS writes fans as
+       * (0, i+1, i+2) whatever the provoking vertex mode, so a fan captured
+       * with provoking-first does not start with its provoking vertex
+       * (dEQP-VK.rasterization.provoking_vertex.transform_feedback.first.
+       * triangle_fan). */
+      .transformFeedbackPreservesTriangleFanProvokingVertex = false,
 
       /* VK_EXT_transform_feedback (LOCAL, Valkyrie RP4-71): libpoly limits,
        * as Honeykrisp. */
