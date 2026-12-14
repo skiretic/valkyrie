@@ -3493,8 +3493,14 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
    bool is_points = gs ? gs->gs_info.mode == MESA_PRIM_POINTS
                        : draw->info.prim == MESA_PRIM_POINTS;
    if (!panvk_priv_mem_check_alloc(is_points ? vs->spds.pos_points
-                                             : vs->spds.pos_triangles))
+                                             : vs->spds.pos_triangles)) {
+      /* LOCAL (Valkyrie, RP4-71): the primitives still count. */
+      if (cmdbuf->state.gfx.xfb.pgq[0] && !gs) {
+         jm_merge_before_draw(cmdbuf);
+         jm_pgq_draw(cmdbuf, &draw->info);
+      }
       return;
+   }
 
    jm_merge_before_draw(cmdbuf);
 

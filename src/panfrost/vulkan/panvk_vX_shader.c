@@ -2135,6 +2135,24 @@ panvk_compile_shader(struct panvk_device *dev,
          pan_nir_lower_mediump_io(rast);
 
 #if PAN_ARCH == 9
+         /* LOCAL (Valkyrie, RP4-71): a GS that writes no position would give
+          * an empty rasterization shader, and a draw without a vertex
+          * shader is skipped, pre-GS program (XFB, queries) included. Write
+          * a NaN position (culled) to keep the draw. */
+         if (!(rast->info.outputs_written & VARYING_BIT_POS)) {
+            nir_function_impl *impl = nir_shader_get_entrypoint(rast);
+            nir_builder b = nir_builder_at(nir_before_impl(impl));
+            nir_store_output(&b, nir_imm_vec4(&b, NAN, NAN, NAN, NAN),
+                             nir_imm_int(&b, 0),
+                             .io_semantics.location = VARYING_SLOT_POS,
+                             .io_semantics.num_slots = 1,
+                             .src_type = nir_type_float32);
+            rast->info.outputs_written |= VARYING_BIT_POS;
+            nir_progress(true, impl, nir_metadata_control_flow);
+         }
+#endif
+
+#if PAN_ARCH == 9
          /* LOCAL (Valkyrie, RP4-71 M2): multiview with a GS on v9, same as
           * panvk_nir_lower_jm_multiview() for a plain VS: the rasterization
           * draw of view N bins into the tiler context of layer N. */
