@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include "util/bitscan.h"
 #include "util/macros.h"
 #include "vk_log.h"
 
@@ -73,6 +74,14 @@ panvk_per_arch(CreateQueryPool)(VkDevice _device,
 #else
    case VK_QUERY_TYPE_TIMESTAMP: {
       reports_per_query = 1;
+      break;
+   }
+#endif
+#if PAN_ARCH == 9
+   /* LOCAL (Valkyrie, RP4-71): one 64-bit report per statistic */
+   case VK_QUERY_TYPE_PIPELINE_STATISTICS: {
+      reports_per_query =
+         MAX2(util_bitcount(pCreateInfo->pipelineStatistics), 1);
       break;
    }
 #endif
@@ -295,6 +304,15 @@ panvk_per_arch(GetQueryPoolResults)(VkDevice _device, VkQueryPool queryPool,
             break;
          }
 #endif
+#if PAN_ARCH == 9
+         case VK_QUERY_TYPE_PIPELINE_STATISTICS: {
+            if (write_results) {
+               for (uint32_t r = 0; r < pool->reports_per_query; r++)
+                  cpu_write_query_result(dst, r, flags, src[r].value);
+            }
+            break;
+         }
+#endif
          default:
             UNREACHABLE("Unsupported query type");
          }
@@ -304,7 +322,12 @@ panvk_per_arch(GetQueryPoolResults)(VkDevice _device, VkQueryPool queryPool,
          status = VK_NOT_READY;
 
       if (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT)
-         cpu_write_query_result(dst, 1, flags, available);
+         cpu_write_query_result(
+            dst,
+            pool->vk.query_type == VK_QUERY_TYPE_PIPELINE_STATISTICS
+               ? pool->reports_per_query
+               : 1,
+            flags, available);
    }
 
    return status;

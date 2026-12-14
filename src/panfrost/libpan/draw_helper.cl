@@ -370,6 +370,94 @@ panlib_jm_predicate_indirect(global uint32_t *out, constant uint32_t *in,
       out[i] = enabled ? in[i] : 0;
 }
 
+/* LOCAL (Valkyrie, RP4-71): pipeline statistics on the v9 job manager, as
+ * Asahi/Honeykrisp do them: computed from the draw parameters by small
+ * kernels (lower bounds, as the spec allows: restart is not taken into
+ * account). Counters are the low 32 bits of the 64-bit query reports; a NULL
+ * pointer means the statistic is not queried. The jobs are barriers, so the
+ * non-atomic adds never overlap. */
+
+/* Input assembly, vertex shader and (without a GS) clipping counts of
+ * draw_count VkDraw[Indexed]IndirectCommands (vertex/index count and
+ * instance count are the first two words of both). */
+KERNEL(1)
+panlib_jm_draw_stats(global uint32_t *ia_vertices,
+                     global uint32_t *ia_primitives,
+                     global uint32_t *vs_invocations,
+                     global uint32_t *c_primitives,
+                     global uint32_t *c_invocations, constant uint32_t *cmd,
+                     uint32_t draw_count, uint32_t stride_el, uint32_t prim)
+{
+   for (uint32_t i = 0; i < draw_count; i++) {
+      poly_increment_ia(ia_vertices, ia_primitives, vs_invocations,
+                        c_primitives, c_invocations, cmd + i * stride_el,
+                        (enum mesa_prim)prim, 0);
+   }
+}
+
+/* Geometry shader counts of one GS draw, after the GS ran: invocations from
+ * the unrolled input primitive count, primitives from the rasterization draw
+ * (gp->draw) the GS wrote, walking its index buffer for restarts when it is
+ * indexed. Clipping counts = the emitted primitives (see poly_pre_gs()). */
+KERNEL(1)
+panlib_jm_gs_stats(global struct poly_geometry_params *gp,
+                   global uint32_t *gs_invocations,
+                   global uint32_t *gs_primitives,
+                   global uint32_t *c_primitives,
+                   global uint32_t *c_invocations, uint64_t index_buffer,
+                   uint32_t index_buffer_range_el, uint32_t invocations,
+                   uint32_t mode, uint32_t indexed__2,
+                   uint32_t index_bytes_log2__3)
+{
+   const enum mesa_prim prim = (enum mesa_prim)mode;
+   const uint32_t count = gp->draw.index_count;
+   uint32_t prims;
+
+   if (indexed__2) {
+      /* Serial walk: GS outputs are small (max_indices per input prim). */
+      const uint32_t first = gp->draw.first_index;
+      const uint32_t restart = (uint32_t)(((uint64_t)1 << (8 << index_bytes_log2__3)) - 1);
+      uint32_t run = 0;
+      prims = 0;
+      for (uint32_t i = 0; i < count; i++) {
+         const uint32_t el = first + i;
+         if (el >= index_buffer_range_el)
+            break;
+
+         uint32_t idx;
+         if (index_bytes_log2__3 == 0)
+            idx = ((global uint8_t *)index_buffer)[el];
+         else if (index_bytes_log2__3 == 1)
+            idx = ((global uint16_t *)index_buffer)[el];
+         else
+            idx = ((global uint32_t *)index_buffer)[el];
+
+         if (idx == restart) {
+            prims += u_decomposed_prims_for_vertices(prim, run);
+            run = 0;
+         } else {
+            run++;
+         }
+      }
+      prims += u_decomposed_prims_for_vertices(prim, run);
+   } else {
+      prims = u_decomposed_prims_for_vertices(prim, count);
+   }
+   prims *= gp->draw.instance_count;
+
+   if (gs_invocations)
+      *gs_invocations += gp->input_primitives * invocations;
+   poly_increment_counters(gs_primitives, c_primitives, c_invocations, prims);
+}
+
+/* Compute shader invocations of a dispatch: grid in workgroups. */
+KERNEL(1)
+panlib_jm_cs_stats(global uint32_t *cs_invocations, constant uint32_t *grid,
+                   uint32_t local_size)
+{
+   *cs_invocations += local_size * grid[0] * grid[1] * grid[2];
+}
+
 #elif PAN_ARCH < 9
 
 struct panlib_draw_info {

@@ -2273,6 +2273,94 @@ jm_launch_gfx_cs(struct panvk_cmd_buffer *cmdbuf,
  * job the IDVS jobs must wait on on return. Returns false if there is
  * nothing to draw or on error.
  */
+/* LOCAL (Valkyrie, RP4-71): pipeline statistics, see panlib_jm_draw_stats()
+ * and the PIPELINE_STATISTICS case of CmdBeginQueryIndexedEXT. */
+#define JM_STAT(cmdbuf, s)                                                     \
+   panvk_cmd_jm_stat_addr(cmdbuf, VK_QUERY_PIPELINE_STATISTIC_##s##_BIT)
+
+/* Input assembly, VS and (without a GS) clipping counts of draw_count
+ * commands at cmds, stride bytes apart. */
+static void
+jm_draw_stats(struct panvk_cmd_buffer *cmdbuf, uint64_t cmds,
+              uint32_t draw_count, uint32_t stride, enum mesa_prim prim)
+{
+   if (!cmdbuf->state.jm_stats.addr)
+      return;
+
+   const bool gs = cmdbuf->state.gfx.gs.shader != NULL;
+   const struct panlib_jm_draw_stats_args args = {
+      .ia_vertices = JM_STAT(cmdbuf, INPUT_ASSEMBLY_VERTICES),
+      .ia_primitives = JM_STAT(cmdbuf, INPUT_ASSEMBLY_PRIMITIVES),
+      .vs_invocations = JM_STAT(cmdbuf, VERTEX_SHADER_INVOCATIONS),
+      .c_primitives = gs ? 0 : JM_STAT(cmdbuf, CLIPPING_PRIMITIVES),
+      .c_invocations = gs ? 0 : JM_STAT(cmdbuf, CLIPPING_INVOCATIONS),
+      .cmd = cmds,
+      .draw_count = draw_count,
+      .stride_el = stride / 4,
+      .prim = prim,
+   };
+
+   if (!args.ia_vertices && !args.ia_primitives && !args.vs_invocations &&
+       !args.c_primitives && !args.c_invocations)
+      return;
+
+   /* A barrier: the adds of two statistics jobs never overlap, and the
+    * write jobs that zeroed the reports are done. */
+   struct panvk_precomp_ctx precomp_ctx = panvk_per_arch(precomp_cs)(cmdbuf);
+   panlib_jm_draw_stats_struct(&precomp_ctx, panlib_1d(1),
+                               PANLIB_BARRIER_JM_BARRIER, args);
+}
+
+static void
+jm_draw_stats_direct(struct panvk_cmd_buffer *cmdbuf,
+                     const struct panvk_draw_data *draw)
+{
+   if (!cmdbuf->state.jm_stats.addr)
+      return;
+
+   const uint32_t cmd[2] = {draw->info.vertex.count,
+                            draw->info.instance.count};
+   uint64_t cmds = panvk_cmd_upload_dev_mem(cmdbuf, desc, cmd, sizeof(cmd),
+                                            4).gpu;
+   if (cmds)
+      jm_draw_stats(cmdbuf, cmds, 1, sizeof(cmd), draw->info.prim);
+}
+
+/* GS invocations/primitives and clipping counts of a GS draw, after the GS
+ * wrote the rasterization draw (gp->draw) and its index buffer (rast). */
+static void
+jm_gs_stats(struct panvk_cmd_buffer *cmdbuf, const struct panvk_draw_info *rast)
+{
+   if (!cmdbuf->state.jm_stats.addr)
+      return;
+
+   const struct panvk_shader *gs = cmdbuf->state.gfx.gs.shader;
+   const struct panlib_jm_gs_stats_args args = {
+      .gp = cmdbuf->state.gfx.poly.gp_addr,
+      .gs_invocations = JM_STAT(cmdbuf, GEOMETRY_SHADER_INVOCATIONS),
+      .gs_primitives = JM_STAT(cmdbuf, GEOMETRY_SHADER_PRIMITIVES),
+      .c_primitives = JM_STAT(cmdbuf, CLIPPING_PRIMITIVES),
+      .c_invocations = JM_STAT(cmdbuf, CLIPPING_INVOCATIONS),
+      .index_buffer = rast->index.buffer_dev_addr,
+      .index_buffer_range_el =
+         rast->index.index_size
+            ? rast->index.buffer_size / rast->index.index_size
+            : 0,
+      .invocations = MAX2(gs->gs_info.invocations, 1),
+      .mode = gs->gs_info.mode,
+   };
+
+   if (!args.gs_invocations && !args.gs_primitives && !args.c_primitives &&
+       !args.c_invocations)
+      return;
+
+   struct panvk_precomp_ctx precomp_ctx = panvk_per_arch(precomp_cs)(cmdbuf);
+   panlib_jm_gs_stats_struct(
+      &precomp_ctx, panlib_1d(1), PANLIB_BARRIER_JM_BARRIER, args,
+      rast->index.index_size != 0,
+      rast->index.index_size ? util_logbase2(rast->index.index_size) : 0);
+}
+
 static bool
 jm_launch_gs(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw,
              unsigned *dep)
@@ -2324,6 +2412,12 @@ jm_launch_gs(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw,
    draw->info = rast;
    draw->vertex_range = rast.vertex.count;
    draw->padded_vertex_count = rast.vertex.count;
+
+   /* LOCAL (Valkyrie, RP4-71): after the GS, a barrier job. */
+   if (cmdbuf->state.jm_stats.addr) {
+      jm_gs_stats(cmdbuf, &rast);
+      job = 0;
+   }
 
    *dep = job;
    if (!rast.vertex.count || !rast.instance.count)
@@ -3167,6 +3261,10 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
 
    jm_merge_before_draw(cmdbuf);
 
+   /* LOCAL (Valkyrie, RP4-71): once per API draw (not per GS view). */
+   if (!draw->jm_views)
+      jm_draw_stats_direct(cmdbuf, draw);
+
    if (gs && cmdbuf->state.gfx.render.view_mask && !draw->jm_views) {
       jm_gs_per_view(cmdbuf, draw, panvk_cmd_draw);
       return;
@@ -3740,6 +3838,12 @@ jm_draw_gs_indirect(struct panvk_cmd_buffer *cmdbuf,
       rast_draw.info.index.restart_enable = true;
    }
 
+   /* LOCAL (Valkyrie, RP4-71): after the GS, a barrier job. */
+   if (cmdbuf->state.jm_stats.addr) {
+      jm_gs_stats(cmdbuf, &rast_draw.info);
+      dep = 0;
+   }
+
    gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
    jm_draw_indirect(cmdbuf, &rast_draw, dep);
 }
@@ -3804,6 +3908,10 @@ panvk_cmd_draw_indirect(struct panvk_cmd_buffer *cmdbuf,
       if (!cmds)
          return;
    }
+
+   /* LOCAL (Valkyrie, RP4-71): pipeline statistics of all commands. */
+   jm_draw_stats(cmdbuf, cmds, MAX2(draw->info.indirect.draw_count, 1),
+                 stride, draw->info.prim);
 
    /* LOCAL (Valkyrie, RP4-71 M2): multiDrawIndirect on v9 = one indirect
     * draw per command, in order (each patches its own MALLOC_VERTEX job). */

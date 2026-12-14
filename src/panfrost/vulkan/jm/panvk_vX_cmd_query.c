@@ -190,6 +190,11 @@ panvk_per_arch(CmdBeginQueryIndexedEXT)(VkCommandBuffer commandBuffer,
 
    switch (pool->vk.query_type) {
    case VK_QUERY_TYPE_OCCLUSION: {
+#if PAN_ARCH == 9
+      /* The occlusion query takes the counter over from fragment shader
+       * invocations (see PIPELINE_STATISTICS below). */
+      cmd->state.jm_stats.fs_oq = false;
+#endif
       cmd->state.gfx.occlusion_query.ptr = report_addr;
       cmd->state.gfx.occlusion_query.mode = flags & VK_QUERY_CONTROL_PRECISE_BIT
                                                ? MALI_OCCLUSION_MODE_COUNTER
@@ -213,6 +218,39 @@ panvk_per_arch(CmdBeginQueryIndexedEXT)(VkCommandBuffer commandBuffer,
       }
       break;
    }
+#if PAN_ARCH == 9
+   /* LOCAL (Valkyrie, RP4-71): pipeline statistics. The draw, GS and
+    * dispatch paths add to the reports with small kernels (see
+    * panlib_jm_draw_stats()); fragment shader invocations are the samples
+    * that pass the depth/stencil tests, counted by the occlusion counter
+    * when no occlusion query uses it (the counter is per sample and after
+    * the tests, so it is an approximation, as the spec allows). */
+   case VK_QUERY_TYPE_PIPELINE_STATISTICS: {
+      for (uint32_t q = query; q < query + n_views; q++) {
+         uint64_t addr = panvk_query_report_dev_addr(pool, q);
+
+         for (unsigned i = 0; i < pool->reports_per_query; i++) {
+            panvk_emit_write_job(
+               cmd, batch, MALI_WRITE_VALUE_TYPE_IMMEDIATE_64,
+               addr + i * sizeof(struct panvk_query_report), 0);
+         }
+      }
+
+      cmd->state.jm_stats.addr = report_addr;
+      cmd->state.jm_stats.flags = pool->vk.pipeline_statistics;
+
+      const uint64_t fs_addr = panvk_cmd_jm_stat_addr(
+         cmd, VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT);
+      if (fs_addr &&
+          cmd->state.gfx.occlusion_query.mode == MALI_OCCLUSION_MODE_DISABLED) {
+         cmd->state.gfx.occlusion_query.ptr = fs_addr;
+         cmd->state.gfx.occlusion_query.mode = MALI_OCCLUSION_MODE_COUNTER;
+         cmd->state.jm_stats.fs_oq = true;
+         gfx_state_set_dirty(cmd, OQ);
+      }
+      break;
+   }
+#endif
    default:
       UNREACHABLE("Unsupported query type");
    }
@@ -248,9 +286,32 @@ panvk_per_arch(CmdEndQueryIndexedEXT)(VkCommandBuffer commandBuffer,
    case VK_QUERY_TYPE_OCCLUSION: {
       cmd->state.gfx.occlusion_query.ptr = 0;
       cmd->state.gfx.occlusion_query.mode = MALI_OCCLUSION_MODE_DISABLED;
+#if PAN_ARCH == 9
+      /* Give the counter back to an active statistics query. */
+      const uint64_t fs_addr = panvk_cmd_jm_stat_addr(
+         cmd, VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT);
+      if (fs_addr) {
+         cmd->state.gfx.occlusion_query.ptr = fs_addr;
+         cmd->state.gfx.occlusion_query.mode = MALI_OCCLUSION_MODE_COUNTER;
+         cmd->state.jm_stats.fs_oq = true;
+      }
+#endif
       gfx_state_set_dirty(cmd, OQ);
       break;
    }
+#if PAN_ARCH == 9
+   case VK_QUERY_TYPE_PIPELINE_STATISTICS: {
+      if (cmd->state.jm_stats.fs_oq) {
+         cmd->state.gfx.occlusion_query.ptr = 0;
+         cmd->state.gfx.occlusion_query.mode = MALI_OCCLUSION_MODE_DISABLED;
+         gfx_state_set_dirty(cmd, OQ);
+      }
+      cmd->state.jm_stats.addr = 0;
+      cmd->state.jm_stats.flags = 0;
+      cmd->state.jm_stats.fs_oq = false;
+      break;
+   }
+#endif
    default:
       UNREACHABLE("Unsupported query type");
    }

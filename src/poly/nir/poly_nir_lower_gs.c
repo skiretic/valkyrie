@@ -1319,6 +1319,7 @@ poly_nir_lower_gs(nir_shader *gs, nir_shader **gs_count, nir_shader **gs_copy,
       .xfb = gs->xfb_info != NULL,
       .shape = -1,
       .multistream = gs->info.gs.active_stream_mask & ~1,
+      .invocations = gs->info.gs.invocations,
    };
 
    int static_indices[4] = {0};

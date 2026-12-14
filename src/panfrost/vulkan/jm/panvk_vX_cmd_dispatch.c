@@ -121,6 +121,35 @@ cmd_dispatch(struct panvk_cmd_buffer *cmdbuf, struct panvk_dispatch_info *info)
 #endif
 
 #if PAN_ARCH == 9
+   /* LOCAL (Valkyrie, RP4-71): compute shader invocations of an active
+    * pipeline statistics query, added before the dispatch (a barrier job:
+    * statistics adds never overlap). */
+   const uint64_t cs_stat = panvk_cmd_jm_stat_addr(
+      cmdbuf, VK_QUERY_PIPELINE_STATISTIC_COMPUTE_SHADER_INVOCATIONS_BIT);
+   if (cs_stat) {
+      uint64_t grid = info->indirect.buffer_dev_addr;
+      if (!grid) {
+         const uint32_t wg[3] = {info->direct.wg_count.x,
+                                 info->direct.wg_count.y,
+                                 info->direct.wg_count.z};
+         grid = panvk_cmd_upload_dev_mem(cmdbuf, desc, wg, sizeof(wg), 4).gpu;
+      }
+      if (grid) {
+         const struct panlib_jm_cs_stats_args args = {
+            .cs_invocations = cs_stat,
+            .grid = grid,
+            .local_size = cs->cs.local_size.x * cs->cs.local_size.y *
+                          cs->cs.local_size.z,
+         };
+         struct panvk_precomp_ctx precomp_ctx =
+            panvk_per_arch(precomp_cs)(cmdbuf);
+         panlib_jm_cs_stats_struct(&precomp_ctx, panlib_1d(1),
+                                   PANLIB_BARRIER_JM_BARRIER, args);
+      }
+   }
+#endif
+
+#if PAN_ARCH == 9
    /* LOCAL (Valkyrie, valkyrie-perf2): a buffer copy that goes into the
     * batch left open for a render-pass merge (see
     * cmd_jm_copy_merge_begin): behind and ahead of NULL barrier jobs, and
