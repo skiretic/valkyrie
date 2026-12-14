@@ -116,8 +116,11 @@ panvk_emit_clear_queries(struct panvk_cmd_buffer *cmd,
    bool had_batch;
    open_batch(cmd, &had_batch);
    struct panvk_precomp_ctx precomp_ctx = panvk_per_arch(precomp_cs)(cmd);
+   /* LOCAL (Valkyrie, RP4-71): a barrier, so a reset recorded after
+    * vkCmdCopyQueryPoolResults (same batch) cannot clear the reports before
+    * the copy kernel read them (dEQP statistics_query.reset_after_copy). */
    panlib_clear_query_result_struct(&precomp_ctx, panlib_1d(query_count),
-                                    PANLIB_BARRIER_NONE, push);
+                                    PANLIB_BARRIER_JM_BARRIER, push);
    close_batch(cmd, had_batch);
 }
 
