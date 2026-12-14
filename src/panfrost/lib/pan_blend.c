@@ -140,6 +140,26 @@ pan_blend_optimize_equation(struct pan_blend_equation *eq,
 {
    unsigned comp_mask = 0xf;
 
+   /* Check to see if any of the disabled channels actually matter.  If not,
+    * smash the blend mask to 0xf.  This must happen with blending disabled
+    * too: a write mask that leaves out only channels the format lacks (RGB
+    * on R11G11B10F or R8G8B8, which is what DXVK/Cemu/Zink emit) is a full
+    * write, and treating it as partial is not just slower (no opaque mode,
+    * tilebuffer read-back) but wrong on Valhall: the fixed-function "replace"
+    * equation with a partial colour mask lets NaN/Inf in the destination leak
+    * into the written channels, which turned MK8's HDR buffer into blue
+    * squares and white sparkles in Cemu.
+    */
+   if (format != PIPE_FORMAT_NONE) {
+      const struct util_format_description *fmt =
+         util_format_description(format);
+
+      comp_mask = util_format_colormask(fmt);
+
+      if (!((~eq->color_mask) & comp_mask))
+         eq->color_mask = 0xf;
+   }
+
    if (!eq->blend_enable)
       return;
 
@@ -164,15 +184,6 @@ pan_blend_optimize_equation(struct pan_blend_equation *eq,
       const struct util_format_description *fmt =
          util_format_description(format);
       assert(eq->is_float == (fmt->channel[0].type == UTIL_FORMAT_TYPE_FLOAT));
-
-      comp_mask = util_format_colormask(fmt);
-
-      /* Check to see if any of the disabled channels actually matter.  If
-       * not, smash the blend mask to 0xf.  Otherwise, pan_blend_is_opaque()
-       * may return false unnecessarily.
-       */
-      if (!((~eq->color_mask) & comp_mask))
-         eq->color_mask = 0xf;
 
       if (!(comp_mask & 0b1000)) {
          eq->rgb_src_factor =
