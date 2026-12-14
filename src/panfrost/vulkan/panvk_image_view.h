@@ -46,6 +46,14 @@ struct panvk_image_view {
 
    /* One image each for 2x 4x 8x 16x. We don't support more than 16x. */
    VkImageView ms_views[4];
+
+   /* LOCAL (Valkyrie, valkyrie-perf2): value of this view's entries in
+    * panvk_device::view_map: the image, and the GPU address range of the
+    * memory objects bound to it. */
+   struct panvk_view_map_entry {
+      const struct vk_image *image;
+      uint64_t mem_lo, mem_hi;
+   } map_entry;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(panvk_image_view, vk.base, VkImageView,

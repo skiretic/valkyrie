@@ -2816,6 +2816,8 @@ jm_merge_try(struct panvk_cmd_buffer *cmdbuf, const VkRenderingInfo *info)
    }
 
    m->open = false;
+   m->copy_window = false;
+   m->copy_done = false;
    m->merged = true;
    m->written_prev |= m->written_cur;
    m->written_cur = 0;
@@ -2905,14 +2907,14 @@ jm_merge_draw_hazard(struct panvk_cmd_buffer *cmdbuf, uint32_t written)
             continue;
 
          uint64_t surfaces = w[4] | ((uint64_t)w[5] << 32);
-         const struct vk_image *img =
+         const struct panvk_view_map_entry *e =
             _mesa_hash_table_u64_search(dev->view_map.ht, surfaces);
-         if (!img) {
+         if (!e) {
             hazard = true;
             break;
          }
          for (unsigned i = 0; i < n; i++) {
-            if (img == imgs[i])
+            if (e->image == imgs[i])
                hazard = true;
          }
       }
@@ -2920,6 +2922,112 @@ jm_merge_draw_hazard(struct panvk_cmd_buffer *cmdbuf, uint32_t written)
    simple_mtx_unlock(&dev->view_map.lock);
 
    return hazard;
+}
+
+static void
+jm_merge_add_fs_range(struct panvk_cmd_buffer_jm_merge_state *m, uint64_t lo,
+                      uint64_t hi)
+{
+   /* Hulls: ranges closer than this merge, so a ring buffer read at a new
+    * offset by every draw stays one entry. */
+   const uint64_t gap = 1ull << 20;
+
+   if (m->fs_unknown || lo >= hi)
+      return;
+
+   for (unsigned i = 0; i < m->fs_range_count; i++) {
+      if (lo <= m->fs_ranges[i].hi + gap && m->fs_ranges[i].lo <= hi + gap) {
+         m->fs_ranges[i].lo = MIN2(m->fs_ranges[i].lo, lo);
+         m->fs_ranges[i].hi = MAX2(m->fs_ranges[i].hi, hi);
+         return;
+      }
+   }
+
+   if (m->fs_range_count == ARRAY_SIZE(m->fs_ranges)) {
+      m->fs_unknown = true;
+      return;
+   }
+
+   m->fs_ranges[m->fs_range_count].lo = lo;
+   m->fs_ranges[m->fs_range_count].hi = hi;
+   m->fs_range_count++;
+}
+
+/* Records what the fragment shader of this draw may read: buffer and
+ * texture descriptors (memory object of the image) of the bound sets and
+ * their dynamic buffers. Anything else makes it unknown. */
+static void
+jm_merge_track_fs_reads(struct panvk_cmd_buffer *cmdbuf)
+{
+   struct panvk_cmd_buffer_jm_merge_state *m = &cmdbuf->state.jm_merge;
+   struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+   const struct panvk_descriptor_state *desc_state =
+      &cmdbuf->state.gfx.desc_state;
+   const struct panvk_shader_variant *fs =
+      cmdbuf->state.gfx.fs.shader
+         ? panvk_shader_only_variant(cmdbuf->state.gfx.fs.shader)
+         : NULL;
+
+   if (m->fs_unknown || !fs)
+      return;
+
+   if (fs->info.reads_untracked_mem || fs->info.writes_global ||
+       desc_state->active_model != PANVK_DESCRIPTOR_MODEL_SETS) {
+      m->fs_unknown = true;
+      return;
+   }
+
+   simple_mtx_lock(&dev->view_map.lock);
+   for (unsigned s = 0; s < MAX_SETS && !m->fs_unknown; s++) {
+      const struct panvk_descriptor_set *set = desc_state->sets[s];
+      if (!set)
+         continue;
+
+      if (!set->descs.host || (set->layout->flags &
+           VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT)) {
+         m->fs_unknown = true;
+         break;
+      }
+
+      for (unsigned d = 0; d < MAX_DYNAMIC_BUFFERS; d++) {
+         if (set->dyn_bufs[d].size) {
+            uint64_t lo = set->dyn_bufs[d].dev_addr +
+                          desc_state->dyn_buf_offsets[s][d];
+            jm_merge_add_fs_range(m, lo, lo + set->dyn_bufs[d].size);
+         }
+      }
+
+      for (unsigned d = 0; d < set->desc_count && !m->fs_unknown; d++) {
+         const uint32_t *w = (const uint32_t *)((const uint8_t *)set->descs.host +
+                                                d * PANVK_DESCRIPTOR_SIZE);
+         switch (w[0] & 0xf) {
+         case MALI_DESCRIPTOR_TYPE_BUFFER: {
+            uint64_t lo = w[2] | ((uint64_t)w[3] << 32);
+            jm_merge_add_fs_range(m, lo, lo + w[1]);
+            break;
+         }
+         case MALI_DESCRIPTOR_TYPE_TEXTURE: {
+            uint64_t surfaces = w[4] | ((uint64_t)w[5] << 32);
+            const struct panvk_view_map_entry *e =
+               dev->view_map.ht
+                  ? _mesa_hash_table_u64_search(dev->view_map.ht, surfaces)
+                  : NULL;
+            if (!e)
+               m->fs_unknown = true;
+            else
+               jm_merge_add_fs_range(m, e->mem_lo, e->mem_hi);
+            break;
+         }
+         case MALI_DESCRIPTOR_TYPE_NULL:
+         case MALI_DESCRIPTOR_TYPE_SAMPLER:
+            break;
+         default:
+            m->fs_unknown = true;
+            break;
+         }
+      }
+   }
+   simple_mtx_unlock(&dev->view_map.lock);
 }
 
 /* Called before every draw: split the merged batch if the draw may read
@@ -2941,6 +3049,9 @@ jm_merge_before_draw(struct panvk_cmd_buffer *cmdbuf)
       cmdbuf->cur_batch->no_frag_dep = false;
       VALK_STAT_ADD(rp_merge_splits, 1);
    }
+
+   if (!PANVK_DEBUG(NO_COPY_MERGE))
+      jm_merge_track_fs_reads(cmdbuf);
 
    if (cmdbuf->vk.dynamic_graphics_state.rs.rasterizer_discard_enable)
       return;

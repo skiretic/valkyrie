@@ -19,6 +19,7 @@
 #include "panvk_entrypoints.h"
 #include "panvk_image.h"
 #include "panvk_image_view.h"
+#include "panvk_device_memory.h"
 #include "panvk_priv_bo.h"
 
 #include "pan_afbc.h"
@@ -321,6 +322,28 @@ view_map_update(struct panvk_device *dev, struct panvk_image_view *view,
       descs[n++] = &view->descs.tex[i];
    descs[n++] = &view->descs.storage_tex;
 
+   if (add) {
+      const struct panvk_image *image =
+         container_of(view->vk.image, struct panvk_image, vk);
+
+      view->map_entry.image = view->vk.image;
+      view->map_entry.mem_lo = UINT64_MAX;
+      view->map_entry.mem_hi = 0;
+      for (unsigned p = 0; p < image->plane_count; p++) {
+         const struct panvk_device_memory *mem = image->planes[p].mem;
+         if (!mem)
+            continue;
+         view->map_entry.mem_lo = MIN2(view->map_entry.mem_lo, mem->addr.dev);
+         view->map_entry.mem_hi =
+            MAX2(view->map_entry.mem_hi, mem->addr.dev + mem->vk.size);
+      }
+      /* Not bound (yet): any address. */
+      if (view->map_entry.mem_lo >= view->map_entry.mem_hi) {
+         view->map_entry.mem_lo = 0;
+         view->map_entry.mem_hi = UINT64_MAX;
+      }
+   }
+
    simple_mtx_lock(&dev->view_map.lock);
    if (add && !dev->view_map.ht)
       dev->view_map.ht = _mesa_hash_table_u64_create(NULL);
@@ -337,7 +360,7 @@ view_map_update(struct panvk_device *dev, struct panvk_image_view *view,
 
       if (add)
          _mesa_hash_table_u64_insert(dev->view_map.ht, surfaces,
-                                     (void *)view->vk.image);
+                                     &view->map_entry);
       else
          _mesa_hash_table_u64_remove(dev->view_map.ht, surfaces);
    }

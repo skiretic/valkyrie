@@ -120,8 +120,32 @@ cmd_dispatch(struct panvk_cmd_buffer *cmdbuf, struct panvk_dispatch_info *info)
       return;
 #endif
 
+#if PAN_ARCH == 9
+   /* LOCAL (Valkyrie, valkyrie-perf2): a buffer copy that goes into the
+    * batch left open for a render-pass merge (see
+    * cmd_jm_copy_merge_begin): behind and ahead of NULL barrier jobs, and
+    * the batch waits for all earlier work (the copy may overwrite what
+    * earlier fragment jobs read). */
+   bool append = cmdbuf->state.jm_merge.copy_append &&
+                 cmdbuf->state.jm_merge.open && cmdbuf->cur_batch && !info->indirect.buffer_dev_addr;
+   struct panvk_batch *batch;
+   if (append) {
+      batch = cmdbuf->cur_batch;
+      struct pan_ptr nj = panvk_cmd_alloc_desc(cmdbuf, JOB_HEADER);
+      if (!nj.gpu)
+         return;
+      util_dynarray_append(&batch->jobs, nj.cpu);
+      pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_NULL, true, false, 0, 0,
+                     &nj, false);
+      batch->no_frag_dep = false;
+   } else {
+      panvk_per_arch(cmd_close_batch)(cmdbuf);
+      batch = panvk_per_arch(cmd_open_batch)(cmdbuf);
+   }
+#else
    panvk_per_arch(cmd_close_batch)(cmdbuf);
    struct panvk_batch *batch = panvk_per_arch(cmd_open_batch)(cmdbuf);
+#endif
 
    const struct panvk_shader_desc_info *cs_desc_info =
       &cmdbuf->state.compute.shader->desc_info;
@@ -305,6 +329,19 @@ cmd_dispatch(struct panvk_cmd_buffer *cmdbuf, struct panvk_dispatch_info *info)
                   false, false, 0, copy_desc_dep, &job, false);
 
 #if PAN_ARCH == 9
+   if (append) {
+      struct pan_ptr nj = panvk_cmd_alloc_desc(cmdbuf, JOB_HEADER);
+      if (nj.gpu) {
+         util_dynarray_append(&batch->jobs, nj.cpu);
+         pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_NULL, true, false, 0, 0,
+                        &nj, false);
+      } else {
+         panvk_per_arch(cmd_close_batch)(cmdbuf);
+      }
+      clear_dirty_after_dispatch(cmdbuf);
+      return;
+   }
+
    /* LOCAL (Valkyrie, valkyrie-perf2): the next render pass may continue
     * this batch, see state.jm_compute_open. */
    if (!indirect && !PANVK_DEBUG(NO_COPY_FOLD) &&

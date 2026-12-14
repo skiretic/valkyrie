@@ -160,6 +160,20 @@ struct panvk_cmd_buffer {
           * targets, 8 depth, 9 stencil. prev = by earlier passes of the
           * batch, cur = by the current pass. */
          uint16_t written_prev, written_cur;
+         /* Buffer copies inside the open batch (v9, see CmdCopyMemoryKHR):
+          * copy_window = only barriers into transfer since the pass ended;
+          * copy_done = a copy went into the batch since; copy_append = the
+          * dispatches of the current copy go into the batch. */
+         bool copy_window, copy_done, copy_append;
+         /* GPU address ranges the fragment shaders of cur_batch's draws may
+          * read (descriptors of the bound sets, merged hulls), or
+          * fs_unknown. A copy into the batch must not write them: it runs
+          * before the batch's fragment job. */
+         bool fs_unknown;
+         uint8_t fs_range_count;
+         struct {
+            uint64_t lo, hi;
+         } fs_ranges[16];
          struct panvk_jm_merge_sig {
             VkRect2D area;
             VkRenderingFlags flags;
@@ -238,6 +252,15 @@ struct panvk_batch *
    panvk_per_arch(cmd_open_batch)(struct panvk_cmd_buffer *cmdbuf);
 
 void panvk_per_arch(cmd_close_batch)(struct panvk_cmd_buffer *cmdbuf);
+
+#if PAN_ARCH == 9
+/* LOCAL (Valkyrie, valkyrie-perf2): CmdCopyMemoryKHR around vk_meta: put
+ * the copy's dispatches into the batch left open for a render-pass merge
+ * when that is safe (see state.jm_merge). */
+void panvk_per_arch(cmd_jm_copy_merge_begin)(
+   struct panvk_cmd_buffer *cmdbuf, const VkCopyDeviceMemoryInfoKHR *info);
+void panvk_per_arch(cmd_jm_copy_merge_end)(struct panvk_cmd_buffer *cmdbuf);
+#endif
 
 /* LOCAL (Valkyrie, valkyrie-perf2): close the batch a render-pass merge
  * left open, before anything that would add jobs to the current batch

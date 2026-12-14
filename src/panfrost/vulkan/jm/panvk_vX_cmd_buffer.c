@@ -20,6 +20,9 @@
 #include "panvk_cmd_pool.h"
 #include "panvk_cmd_push_constant.h"
 #include "panvk_device.h"
+#include "panvk_device_memory.h"
+#include "panvk_image.h"
+#include "panvk_image_view.h"
 #include "panvk_entrypoints.h"
 #include "panvk_instance.h"
 #include "panvk_meta.h"
@@ -157,6 +160,8 @@ panvk_per_arch(cmd_close_batch)(struct panvk_cmd_buffer *cmdbuf)
     * fragment work before the batch, not for the batch's own earlier passes:
     * the next batch waits for all of it. */
    cmdbuf->state.jm_merge.open = false;
+   cmdbuf->state.jm_merge.copy_window = false;
+   cmdbuf->state.jm_merge.copy_done = false;
    cmdbuf->state.jm_compute_open = false;
    if (batch && cmdbuf->state.jm_merge.merged)
       panvk_cmd_jm_add_frag_dep(cmdbuf);
@@ -501,6 +506,8 @@ panvk_per_arch(cmd_open_batch)(struct panvk_cmd_buffer *cmdbuf)
    cmdbuf->state.jm_merge.merged = false;
    cmdbuf->state.jm_merge.written_prev = 0;
    cmdbuf->state.jm_merge.written_cur = 0;
+   cmdbuf->state.jm_merge.fs_unknown = false;
+   cmdbuf->state.jm_merge.fs_range_count = 0;
 #endif
    return cmdbuf->cur_batch;
 }
@@ -995,6 +1002,147 @@ jm_merge_barrier_ok(const VkDependencyInfo *info)
 
    return true;
 }
+
+/* LOCAL (Valkyrie, valkyrie-perf2): buffer copies inside a batch left open
+ * for a render-pass merge (see CmdCopyMemoryKHR). Before the copy: barriers
+ * into transfer stages that make no shader or attachment writes visible (the
+ * copy waits for the batch's earlier jobs and all earlier work, and does not
+ * write what the batch's fragment shaders read). After it: barriers from
+ * transfer stages (later jobs of the batch start after the copy, its
+ * fragment job after the whole chain). No image barriers either way. */
+#define JM_TRANSFER_STAGES                                                     \
+   (VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT |     \
+    VK_PIPELINE_STAGE_2_BLIT_BIT | VK_PIPELINE_STAGE_2_RESOLVE_BIT |          \
+    VK_PIPELINE_STAGE_2_CLEAR_BIT)
+
+static bool
+jm_copy_barrier_ok(const VkDependencyInfo *info, bool before)
+{
+   if (info->imageMemoryBarrierCount)
+      return false;
+
+   for (uint32_t i = 0;
+        i < info->memoryBarrierCount + info->bufferMemoryBarrierCount; i++) {
+      VkPipelineStageFlags2 src_stages, dst_stages;
+      VkAccessFlags2 src_access;
+
+      if (i < info->memoryBarrierCount) {
+         const VkMemoryBarrier2 *b = &info->pMemoryBarriers[i];
+         src_stages = b->srcStageMask;
+         dst_stages = b->dstStageMask;
+         src_access = b->srcAccessMask;
+      } else {
+         const VkBufferMemoryBarrier2 *b =
+            &info->pBufferMemoryBarriers[i - info->memoryBarrierCount];
+         if (b->srcQueueFamilyIndex != b->dstQueueFamilyIndex)
+            return false;
+         src_stages = b->srcStageMask;
+         dst_stages = b->dstStageMask;
+         src_access = b->srcAccessMask;
+      }
+
+      src_stages = vk_expand_src_stage_flags2(src_stages);
+      dst_stages = vk_expand_dst_stage_flags2(dst_stages);
+
+      if (before) {
+         if (dst_stages & ~(JM_TRANSFER_STAGES |
+                            VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT))
+            return false;
+         if (src_access & ~(VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT |
+                            VK_ACCESS_2_INDEX_READ_BIT |
+                            VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT |
+                            VK_ACCESS_2_UNIFORM_READ_BIT |
+                            VK_ACCESS_2_SHADER_READ_BIT |
+                            VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
+                            VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+                            VK_ACCESS_2_TRANSFER_READ_BIT |
+                            VK_ACCESS_2_TRANSFER_WRITE_BIT |
+                            VK_ACCESS_2_HOST_READ_BIT |
+                            VK_ACCESS_2_HOST_WRITE_BIT |
+                            VK_ACCESS_2_MEMORY_READ_BIT))
+            return false;
+      } else {
+         if (src_stages & ~(JM_TRANSFER_STAGES |
+                            VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT))
+            return false;
+      }
+   }
+
+   return true;
+}
+#endif
+
+#if PAN_ARCH == 9
+static bool
+jm_ranges_overlap(uint64_t lo0, uint64_t hi0, uint64_t lo1, uint64_t hi1)
+{
+   return lo0 < hi1 && lo1 < hi0;
+}
+
+void
+panvk_per_arch(cmd_jm_copy_merge_begin)(struct panvk_cmd_buffer *cmdbuf,
+                                        const VkCopyDeviceMemoryInfoKHR *info)
+{
+   struct panvk_cmd_buffer_jm_merge_state *m = &cmdbuf->state.jm_merge;
+   const struct panvk_rendering_state *render = &cmdbuf->state.gfx.render;
+
+   m->copy_append = false;
+   if (PANVK_DEBUG(NO_COPY_MERGE) || !m->open || !m->copy_window ||
+       !cmdbuf->cur_batch || m->fs_unknown || info->regionCount > 8)
+      return;
+
+   /* Attachments of the open pass: their memory is written when the
+    * fragment job runs, after the copy. */
+   const struct panvk_image_view *atts[MAX_RTS + 2];
+   unsigned natt = 0;
+   for (unsigned i = 0; i < MAX_RTS; i++) {
+      if (render->color_attachments.iviews[i])
+         atts[natt++] = render->color_attachments.iviews[i];
+   }
+   if (render->z_attachment.iview)
+      atts[natt++] = render->z_attachment.iview;
+   if (render->s_attachment.iview)
+      atts[natt++] = render->s_attachment.iview;
+
+   for (uint32_t r = 0; r < info->regionCount; r++) {
+      const VkDeviceMemoryCopyKHR *c = &info->pRegions[r];
+      uint64_t lo = c->dstRange.address, hi = lo + c->dstRange.size;
+      uint64_t slo = c->srcRange.address, shi = slo + c->srcRange.size;
+
+      for (unsigned i = 0; i < m->fs_range_count; i++) {
+         if (jm_ranges_overlap(lo, hi, m->fs_ranges[i].lo, m->fs_ranges[i].hi))
+            return;
+      }
+
+      for (unsigned i = 0; i < natt; i++) {
+         const struct panvk_image *img =
+            container_of(atts[i]->vk.image, struct panvk_image, vk);
+         for (unsigned p = 0; p < img->plane_count; p++) {
+            const struct panvk_device_memory *mem = img->planes[p].mem;
+            if (!mem ||
+                jm_ranges_overlap(lo, hi, mem->addr.dev,
+                                  mem->addr.dev + mem->vk.size) ||
+                jm_ranges_overlap(slo, shi, mem->addr.dev,
+                                  mem->addr.dev + mem->vk.size))
+               return;
+         }
+      }
+   }
+
+   m->copy_append = true;
+}
+
+void
+panvk_per_arch(cmd_jm_copy_merge_end)(struct panvk_cmd_buffer *cmdbuf)
+{
+   struct panvk_cmd_buffer_jm_merge_state *m = &cmdbuf->state.jm_merge;
+
+   if (m->copy_append && m->open && cmdbuf->cur_batch) {
+      m->copy_done = true;
+      VALK_STAT_ADD(copy_merges, 1);
+   }
+   m->copy_append = false;
+}
 #endif
 
 VKAPI_ATTR void VKAPI_CALL
@@ -1005,6 +1153,22 @@ panvk_per_arch(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
 
 #if PAN_ARCH == 9
    /* LOCAL (Valkyrie, valkyrie-perf2): between two passes that may merge. */
+   if (cmdbuf->state.jm_merge.open && !PANVK_DEBUG(NO_COPY_MERGE)) {
+      bool after = cmdbuf->state.jm_merge.copy_done &&
+                   jm_copy_barrier_ok(pDependencyInfo, false);
+      if (!after && jm_copy_barrier_ok(pDependencyInfo, true)) {
+         cmdbuf->state.jm_merge.copy_window = true;
+         VALK_STAT_ADD(barriers, 1);
+         return;
+      }
+      if (after) {
+         /* What it asks of later batches still applies to them. */
+         VALK_STAT_ADD(barriers, 1);
+         if (barrier_frag_to_vtc_kind(pDependencyInfo) == PANVK_FRAG_DEP_NOW)
+            panvk_cmd_jm_add_frag_dep(cmdbuf);
+         return;
+      }
+   }
    if (cmdbuf->state.jm_merge.open) {
       if (jm_merge_barrier_ok(pDependencyInfo)) {
          VALK_STAT_ADD(barriers, 1);

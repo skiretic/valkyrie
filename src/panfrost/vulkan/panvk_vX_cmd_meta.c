@@ -429,9 +429,15 @@ panvk_per_arch(CmdCopyMemoryKHR)(VkCommandBuffer commandBuffer,
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    struct panvk_cmd_meta_compute_save_ctx save = {0};
 
+#if PAN_ARCH == 9
+   panvk_per_arch(cmd_jm_copy_merge_begin)(cmdbuf, pCopyMemoryInfo);
+#endif
    meta_compute_start(cmdbuf, &save);
    vk_meta_copy_memory(&cmdbuf->vk, &dev->meta, pCopyMemoryInfo);
    meta_compute_end(cmdbuf, &save);
+#if PAN_ARCH == 9
+   panvk_per_arch(cmd_jm_copy_merge_end)(cmdbuf);
+#endif
 }
 
 static bool

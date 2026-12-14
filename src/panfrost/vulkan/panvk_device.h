@@ -149,7 +149,8 @@ struct panvk_device {
    } shared_tls;
 
    /* LOCAL (Valkyrie, valkyrie-perf2): texture descriptor "surfaces"
-    * address -> struct vk_image * of every live image view, so the JM
+    * address -> struct panvk_view_map_entry * of every live image view (in
+    * the view; image and memory range), so the JM
     * render-pass merge can tell which image a descriptor in a bound set
     * samples (see jm/panvk_vX_cmd_draw.c:jm_merge_draw_hazard()). The image
     * pointer is only compared, never dereferenced. Created on first use. */
