@@ -202,6 +202,9 @@ struct panvk_graphics_sysvals {
       uint32_t vertex_range_min;
       uint32_t vertex_range_max;
       uint32_t vertex_attrib_max;
+      /* LOCAL (Valkyrie, RP4-71 M2): gl_DrawID of a v9 multi-draw indirect
+       * draw (one draw per command), 0 for every other draw. */
+      uint32_t draw_id;
 #endif
    } vs;
 

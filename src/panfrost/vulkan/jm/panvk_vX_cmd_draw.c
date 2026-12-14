@@ -62,6 +62,11 @@ struct panvk_draw_data {
    } fs;
    uint64_t varying_bufs;
    uint64_t position;
+#if PAN_ARCH == 9
+   /* LOCAL (Valkyrie, RP4-71 M2): the views this copy of a multiview draw is
+    * issued for (jm_gs_per_view()), 0 = every view of render.view_mask. */
+   uint32_t jm_views;
+#endif
    union {
       uint64_t psiz;
       float line_width;
@@ -86,6 +91,18 @@ struct panvk_draw_data {
       uint64_t attrib_bufs;
    } indirect_info;
 };
+
+/* The views a draw is issued for (see panvk_draw_data::jm_views). */
+static uint32_t
+draw_view_mask(const struct panvk_cmd_buffer *cmdbuf,
+               const struct panvk_draw_data *draw)
+{
+#if PAN_ARCH == 9
+   if (draw->jm_views)
+      return draw->jm_views;
+#endif
+   return cmdbuf->state.gfx.render.view_mask;
+}
 
 static bool
 is_indirect_draw(const struct panvk_draw_data *draw)
@@ -2022,8 +2039,10 @@ jm_draw_vertex_split(const struct panvk_cmd_buffer *cmdbuf, bool indexed,
  * runs as a compute job (PANVK_GS_VARIANT_MAIN) per input primitive, and the
  * GS rasterization variant is the hardware vertex shader of a regular IDVS
  * draw. The three jobs are chained through dependency 1 in the vertex/tiler
- * job chain. Only direct draws without primitive restart are handled; the
- * others are dropped with a warning.
+ * job chain. Direct draws without primitive restart go through
+ * jm_launch_gs(); indirect draws (one per command of a multi-draw) and direct
+ * draws with primitive restart go through jm_draw_gs_indirect(). Multiview
+ * runs the whole sequence once per view (jm_gs_per_view()).
  */
 static VkResult
 prepare_gs_desc(struct panvk_cmd_buffer *cmdbuf)
@@ -2317,6 +2336,26 @@ jm_launch_gs(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw,
 
    return true;
 }
+
+/* Multiview with a GS: the SW VS, the GS and the rasterization draw all see
+ * gl_ViewIndex, so run the whole sequence once per view, each copy with
+ * its own buffers and the view index in the layer_id sysval (read by the
+ * compute jobs too, whose FAUs are emitted before prepare_draw_layer()).
+ * The rasterization draw of each copy is issued for its view only. */
+static void
+jm_gs_per_view(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw,
+               void (*draw_fn)(struct panvk_cmd_buffer *,
+                               struct panvk_draw_data *))
+{
+   u_foreach_bit(v, cmdbuf->state.gfx.render.view_mask) {
+      struct panvk_draw_data one = *draw;
+      one.jm_views = BITFIELD_BIT(v);
+      cmdbuf->state.gfx.sysvals.layer_id = v;
+      gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
+      gfx_state_set_dirty(cmdbuf, GS_PUSH_UNIFORMS);
+      draw_fn(cmdbuf, &one);
+   }
+}
 #endif
 
 static VkResult
@@ -2338,7 +2377,11 @@ prepare_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
     * pilot shader dealing with descriptor copies, and we need one
     * <vertex,tiler> pair per draw.
     */
-   if (batch->vtc_jc.job_index + (4 * cmdbuf->state.gfx.render.layer_count) >=
+   /* LOCAL (Valkyrie): a v9 draw also adds helper jobs (index range, indirect
+    * and GS setup, SW VS, GS) besides one IDVS job per layer; multi-draw
+    * indirect makes long chains likely, so keep a margin for them. */
+   if (batch->vtc_jc.job_index + 32 +
+          (4 * cmdbuf->state.gfx.render.layer_count) >=
        UINT16_MAX) {
       panvk_per_arch(cmd_close_batch)(cmdbuf);
       batch = panvk_per_arch(cmd_open_batch)(cmdbuf);
@@ -3097,6 +3140,11 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
 
    jm_merge_before_draw(cmdbuf);
 
+   if (gs && cmdbuf->state.gfx.render.view_mask && !draw->jm_views) {
+      jm_gs_per_view(cmdbuf, draw, panvk_cmd_draw);
+      return;
+   }
+
    if (gs && draw->info.index.index_size && draw->info.index.restart_enable) {
       jm_draw_gs_indirect(cmdbuf, draw);
       return;
@@ -3185,7 +3233,7 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
                      &draw->jobs.frag_copy_desc, false);
    }
 
-   uint32_t view_mask = cmdbuf->state.gfx.render.view_mask;
+   uint32_t view_mask = draw_view_mask(cmdbuf, draw);
    assert(view_mask == 0 || util_bitcount(view_mask) <= batch->fb.layer_count);
    uint32_t enabled_layer_count = view_mask
                                      ? util_bitcount(view_mask)
@@ -3300,7 +3348,7 @@ jm_draw_indirect(struct panvk_cmd_buffer *cmdbuf,
    struct panvk_batch *batch = cmdbuf->cur_batch;
    struct panvk_precomp_ctx precomp_ctx = panvk_per_arch(precomp_cs)(cmdbuf);
 
-   uint32_t view_mask = cmdbuf->state.gfx.render.view_mask;
+   uint32_t view_mask = draw_view_mask(cmdbuf, draw);
    assert(view_mask == 0 || util_bitcount(view_mask) <= batch->fb.layer_count);
    uint32_t enabled_layer_count = view_mask
                                      ? util_bitcount(view_mask)
@@ -3440,11 +3488,15 @@ jm_draw_gs_indirect(struct panvk_cmd_buffer *cmdbuf,
                                       : rast->spds.pos_triangles))
       return;
 
-   if (draw->info.indirect.draw_count > 1 ||
-       draw->info.indirect.count_buffer_dev_addr) {
-      mesa_logw_once("panvk/v9: multi-draw indirect GS draw dropped");
+   if (cmdbuf->state.gfx.render.view_mask && !draw->jm_views) {
+      jm_gs_per_view(cmdbuf, draw, jm_draw_gs_indirect);
       return;
    }
+
+   /* panvk_cmd_draw_indirect() splits multi-draws; there is no indirect
+    * count on v9 (drawIndirectCount is not advertised). */
+   assert(draw->info.indirect.draw_count <= 1 &&
+          !draw->info.indirect.count_buffer_dev_addr);
 
    cmdbuf->state.gfx.fs.required =
       fs_required(&cmdbuf->state.gfx, &cmdbuf->vk.dynamic_graphics_state);
@@ -3645,6 +3697,7 @@ jm_draw_gs_indirect(struct panvk_cmd_buffer *cmdbuf,
          .indirect.draw_count = 1,
          .prim = gsi->mode,
       },
+      .jm_views = draw->jm_views,
    };
    if (gsi->shape == POLY_GS_SHAPE_DYNAMIC_INDEXED) {
       rast_draw.info.index.buffer_dev_addr = heap_base;
@@ -3672,10 +3725,30 @@ panvk_cmd_draw_indirect(struct panvk_cmd_buffer *cmdbuf,
 #if PAN_ARCH == 9
    jm_merge_before_draw(cmdbuf);
 
-   if (cmdbuf->state.gfx.gs.shader)
-      jm_draw_gs_indirect(cmdbuf, draw);
-   else
-      jm_draw_indirect(cmdbuf, draw, 0);
+   /* LOCAL (Valkyrie, RP4-71 M2): multiDrawIndirect on v9 = one indirect
+    * draw per command, in order (each patches its own MALLOC_VERTEX job). */
+   const uint32_t draw_count = MAX2(draw->info.indirect.draw_count, 1);
+   for (uint32_t i = 0; i < draw_count; i++) {
+      struct panvk_draw_data one = *draw;
+      one.info.indirect.buffer_dev_addr +=
+         (uint64_t)i * draw->info.indirect.stride;
+      one.info.indirect.draw_count = 1;
+
+      if (cmdbuf->state.gfx.sysvals.vs.draw_id != i) {
+         cmdbuf->state.gfx.sysvals.vs.draw_id = i;
+         gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
+      }
+
+      if (cmdbuf->state.gfx.gs.shader)
+         jm_draw_gs_indirect(cmdbuf, &one);
+      else
+         jm_draw_indirect(cmdbuf, &one, 0);
+   }
+
+   if (cmdbuf->state.gfx.sysvals.vs.draw_id != 0) {
+      cmdbuf->state.gfx.sysvals.vs.draw_id = 0;
+      gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
+   }
 #else
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    const struct panvk_shader_variant *vs =
@@ -4191,8 +4264,9 @@ panvk_per_arch(CmdDrawIndirect)(VkCommandBuffer commandBuffer, VkBuffer _buffer,
    if (drawCount == 0)
       return;
 
-   /* We cannot support arbitrary draw count on JM */
-   assert(drawCount == 1);
+   /* v9 loops over the draws in panvk_cmd_draw_indirect() (multiDrawIndirect,
+    * RP4-71 M2); older JM cannot support arbitrary draw count. */
+   assert(PAN_ARCH == 9 || drawCount == 1);
 
    struct panvk_draw_data draw = {
       .info = {
@@ -4223,8 +4297,9 @@ panvk_per_arch(CmdDrawIndexedIndirect)(VkCommandBuffer commandBuffer,
    if (drawCount == 0 || cmdbuf->state.gfx.ib.size == 0)
       return;
 
-   /* We cannot support arbitrary draw count on JM */
-   assert(drawCount == 1);
+   /* v9 loops over the draws in panvk_cmd_draw_indirect() (multiDrawIndirect,
+    * RP4-71 M2); older JM cannot support arbitrary draw count. */
+   assert(PAN_ARCH == 9 || drawCount == 1);
 
    struct panvk_draw_data draw = {
       .info = {

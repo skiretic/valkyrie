@@ -1148,6 +1148,59 @@ bifrost_vs_intrinsic_writes_memory(nir_intrinsic_op op)
    }
 }
 
+/* LOCAL (Valkyrie, RP4-71 M2): the outputs a memory op's result reaches,
+ * following ALU and phi chains (the GS rasterization shader of libpoly
+ * selects its vertex's outputs with bcsel/phi before store_output, so a GS
+ * atomic counter result never feeds store_output directly). Any other use
+ * (a condition, an address, a memory op) adds
+ * VA_SHADER_OUTPUT_POSITION_BIT, which keeps the op in the position stage.
+ */
+static unsigned
+bifrost_vs_result_output_mask(nir_def *def, unsigned depth)
+{
+   if (depth > 8)
+      return VA_SHADER_OUTPUT_POSITION_BIT;
+
+   unsigned mask = 0;
+   nir_foreach_use_including_if(use, def) {
+      if (nir_src_is_if(use))
+         return VA_SHADER_OUTPUT_POSITION_BIT;
+
+      nir_instr *parent = nir_src_use_instr(use);
+      switch (parent->type) {
+      case nir_instr_type_alu: {
+         nir_alu_instr *alu = nir_instr_as_alu(parent);
+         if (strstr(nir_op_infos[alu->op].name, "csel") &&
+             use == &alu->src[0].src)
+            return VA_SHADER_OUTPUT_POSITION_BIT;
+         mask |= bifrost_vs_result_output_mask(&alu->def, depth + 1);
+         break;
+      }
+      case nir_instr_type_phi:
+         mask |= bifrost_vs_result_output_mask(
+            &nir_instr_as_phi(parent)->def, depth + 1);
+         break;
+      case nir_instr_type_intrinsic: {
+         nir_intrinsic_instr *p = nir_instr_as_intrinsic(parent);
+         if ((p->intrinsic != nir_intrinsic_store_output &&
+              p->intrinsic != nir_intrinsic_store_per_view_output) ||
+             use != &p->src[0])
+            return VA_SHADER_OUTPUT_POSITION_BIT;
+         nir_io_semantics sem = nir_intrinsic_io_semantics(p);
+         mask |= BITFIELD_BIT(va_shader_output_from_loc(sem.location));
+         break;
+      }
+      default:
+         return VA_SHADER_OUTPUT_POSITION_BIT;
+      }
+
+      if (mask & (VA_SHADER_OUTPUT_POSITION_BIT | VA_SHADER_OUTPUT_ATTRIB_BIT))
+         return mask;
+   }
+
+   return mask;
+}
+
 static bool
 bifrost_nir_lower_vs_atomics_impl(nir_builder *b, nir_intrinsic_instr *intr,
                                   UNUSED void *data)
@@ -1158,21 +1211,8 @@ bifrost_nir_lower_vs_atomics_impl(nir_builder *b, nir_intrinsic_instr *intr,
    const bool has_dest = nir_intrinsic_infos[intr->intrinsic].has_dest;
    unsigned output_mask = 0;
 
-   if (has_dest) {
-      nir_foreach_use(use, &intr->def) {
-         nir_instr *parent = nir_src_use_instr(use);
-         if (parent->type != nir_instr_type_intrinsic)
-            continue;
-
-         nir_intrinsic_instr *parent_intr = nir_instr_as_intrinsic(parent);
-         if (parent_intr->intrinsic != nir_intrinsic_store_output &&
-             parent_intr->intrinsic != nir_intrinsic_store_per_view_output)
-            continue;
-
-         nir_io_semantics sem = nir_intrinsic_io_semantics(parent_intr);
-         output_mask |= BITFIELD_BIT(va_shader_output_from_loc(sem.location));
-      }
-   }
+   if (has_dest)
+      output_mask = bifrost_vs_result_output_mask(&intr->def, 0);
 
    /* Only an atomic whose result goes to varyings and nowhere else in the
     * position/attribute outputs stays in the varying stage; everything else
@@ -1209,6 +1249,14 @@ static bool
 bifrost_nir_lower_vs_atomics(nir_shader *shader)
 {
    assert(shader->info.stage == MESA_SHADER_VERTEX);
+
+   /* The GS rasterization shader of libpoly still keeps its outputs in
+    * temporaries here: make the result -> output chains SSA. */
+   NIR_PASS(_, shader, nir_lower_global_vars_to_local);
+   NIR_PASS(_, shader, nir_lower_vars_to_ssa);
+   NIR_PASS(_, shader, nir_opt_copy_prop);
+   NIR_PASS(_, shader, nir_opt_constant_folding);
+   NIR_PASS(_, shader, nir_opt_dce);
    return nir_shader_intrinsics_pass(shader, bifrost_nir_lower_vs_atomics_impl,
                                      nir_metadata_none, NULL);
 }

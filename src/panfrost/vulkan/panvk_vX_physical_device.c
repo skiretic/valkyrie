@@ -320,7 +320,7 @@ panvk_per_arch(get_physical_device_features)(
       .sampleRateShading = true,
       .dualSrcBlend = true,
       .logicOp = true,
-      .multiDrawIndirect = PAN_ARCH >= 10,
+      .multiDrawIndirect = PAN_ARCH >= 9, /* v9: CPU loop (RP4-71 M2) */
       .drawIndirectFirstInstance = true,
       .depthClamp = true,
       .depthBiasClamp = true,
@@ -383,7 +383,7 @@ panvk_per_arch(get_physical_device_features)(
       .storagePushConstant16 = true,
       .storageInputOutput16 = true,
       .multiview = PAN_ARCH >= 9,
-      .multiviewGeometryShader = false,
+      .multiviewGeometryShader = PAN_ARCH == 9, /* RP4-71 M2 */
       .multiviewTessellationShader = false,
       .variablePointersStorageBuffer = true,
       .variablePointers = true,
@@ -1006,7 +1006,7 @@ panvk_per_arch(get_physical_device_properties)(
       .mipmapPrecisionBits = 8,
       /* Software limit. */
       .maxDrawIndexedIndexValue = UINT32_MAX,
-      .maxDrawIndirectCount = PAN_ARCH >= 10 ? UINT32_MAX : 1,
+      .maxDrawIndirectCount = PAN_ARCH >= 9 ? UINT32_MAX : 1,
       .maxSamplerLodBias = (float)INT16_MAX / 256.0f,
       .maxSamplerAnisotropy = 16,
       .maxViewports = 1,
@@ -1462,7 +1462,9 @@ panvk_per_arch(get_physical_device_properties)(
             "Valkyrie " VALKYRIE_VERSION ", Mesa " PACKAGE_VERSION MESA_GIT_SHA1);
 
    if (PAN_ARCH == 9 || instance->drirc.misc.enable_gs_xfb) {
-      properties->maxGeometryShaderInvocations = 32;
+      /* LOCAL (Valkyrie, RP4-71 M2): libpoly turns GS instancing into a
+       * loop inside the shader, so v9 is not limited to the minimum 32. */
+      properties->maxGeometryShaderInvocations = PAN_ARCH == 9 ? 127 : 32;
       /* These are the same as maxVertexOutputComponents. GS outputs
        * components is only limited by the HW VS limit. GS input is limited by
        * the SW VS limit.

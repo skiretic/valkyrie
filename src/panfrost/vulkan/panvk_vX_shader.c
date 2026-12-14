@@ -119,11 +119,15 @@ panvk_lower_sysvals(nir_builder *b, nir_instr *instr, void *data)
       if (ctx->state->mv->view_mask == 0) {
          val = nir_imm_zero(b, 1, 32);
          break;
-      } else if (b->shader->info.stage == MESA_SHADER_VERTEX) {
+      } else if (b->shader->info.stage == MESA_SHADER_VERTEX ||
+                 (PAN_ARCH == 9 &&
+                  b->shader->info.stage != MESA_SHADER_FRAGMENT)) {
 #if PAN_ARCH == 9
          /* JM has no view mask in the IDVS job: the draw is issued once per
           * view (see panvk_cmd_draw() in jm/panvk_vX_cmd_draw.c) and each
-          * copy gets its view index through its own FAUs.
+          * copy gets its view index through its own FAUs. With a geometry
+          * shader the SW VS and GS compute jobs also run once per view
+          * (jm_gs_per_view()) and read it the same way.
           */
          val = load_sysval(b, graphics, bit_size, layer_id);
          break;
@@ -153,11 +157,17 @@ panvk_lower_sysvals(nir_builder *b, nir_instr *instr, void *data)
       if (PAN_ARCH >= 10)
          return false;
 
+#if PAN_ARCH == 9
+      /* LOCAL (Valkyrie, RP4-71 M2): v9 multiDrawIndirect issues one draw
+       * per command and sets vs.draw_id for each (0 otherwise). */
+      val = load_sysval(b, graphics, bit_size, vs.draw_id);
+#else
       /* TODO: We only implement single-draw direct and indirect draws, so this
        * is sufficient. We'll revisit this when we get around to implementing
        * multidraw. */
       assert(b->shader->info.stage == MESA_SHADER_VERTEX);
       val = nir_imm_int(b, 0);
+#endif
       break;
 
    case nir_intrinsic_load_printf_buffer_address:
@@ -2012,8 +2022,8 @@ panvk_compile_shader(struct panvk_device *dev,
    }
 
    case MESA_SHADER_GEOMETRY: {
-      /* TODO: Multiview */
-      assert(inputs.view_mask == 0);
+      /* TODO: Multiview (v9 runs the GS once per view, see below) */
+      assert(PAN_ARCH == 9 || inputs.view_mask == 0);
 
       nir_shader *main = info->nir;
 
@@ -2036,6 +2046,23 @@ panvk_compile_shader(struct panvk_device *dev,
 
       if (rast) {
          pan_nir_lower_mediump_io(rast);
+
+#if PAN_ARCH == 9
+         /* LOCAL (Valkyrie, RP4-71 M2): multiview with a GS on v9, same as
+          * panvk_nir_lower_jm_multiview() for a plain VS: the rasterization
+          * draw of view N bins into the tiler context of layer N. */
+         if (inputs.view_mask &&
+             !(rast->info.outputs_written & VARYING_BIT_LAYER)) {
+            nir_function_impl *impl = nir_shader_get_entrypoint(rast);
+            nir_builder b = nir_builder_at(nir_after_impl(impl));
+            nir_store_output(&b, nir_load_view_index(&b), nir_imm_int(&b, 0),
+                             .io_semantics.location = VARYING_SLOT_LAYER,
+                             .io_semantics.num_slots = 1,
+                             .src_type = nir_type_int32);
+            rast->info.outputs_written |= VARYING_BIT_LAYER;
+            nir_progress(true, impl, nir_metadata_control_flow);
+         }
+#endif
 
          /* The GS rasterization needs proper bases later on */
          NIR_PASS(_, rast, nir_recompute_io_bases, nir_var_shader_out);
