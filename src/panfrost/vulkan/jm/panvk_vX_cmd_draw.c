@@ -2231,6 +2231,9 @@ jm_pgq_draw(struct panvk_cmd_buffer *cmdbuf, const struct panvk_draw_info *draw)
    }
 
    struct panvk_batch *batch = jm_xfb_batch(cmdbuf);
+   /* Ordered after the earlier counter updates (vtc_indep, see
+    * CmdBeginQueryIndexedEXT). */
+   batch->no_frag_dep = false;
    struct panvk_precomp_ctx precomp_ctx = panvk_per_arch(precomp_cs)(cmdbuf);
    const struct panlib_jm_pgq_draws_args args = {
       .counter = counter,
@@ -2531,6 +2534,10 @@ jm_launch_gs_pre(struct panvk_cmd_buffer *cmdbuf, const uint32_t grid[3],
    const struct panvk_shader_variant *pre = panvk_pre_gs_variant(gs);
    struct panvk_batch *batch = cmdbuf->cur_batch;
    unsigned job = *dep;
+
+   /* The counters and offsets are updated in order across batches: no
+    * vtc_indep (see CmdBeginQueryIndexedEXT). */
+   batch->no_frag_dep = false;
 
    if (gsi->count_words && count->bin_size) {
       if (count_job && count_job->gpu) {

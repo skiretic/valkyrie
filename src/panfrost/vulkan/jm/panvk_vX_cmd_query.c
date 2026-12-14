@@ -249,6 +249,15 @@ panvk_per_arch(CmdBeginQueryIndexedEXT)(VkCommandBuffer commandBuffer,
    }
 
    close_batch(cmd, had_batch);
+
+#if PAN_ARCH == 9
+   /* LOCAL (Valkyrie, RP4-71): the next batch must not overlap the reset
+    * above (vtc_indep in panvk_queue_submit_batch()): the counter updates
+    * after it, the add at End included, are ordered after that batch. */
+   if (pool->vk.query_type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT ||
+       pool->vk.query_type == VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT)
+      panvk_cmd_jm_add_frag_dep(cmd);
+#endif
 }
 
 VKAPI_ATTR void VKAPI_CALL
