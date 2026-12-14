@@ -2634,6 +2634,9 @@ jm_draw_stats(struct panvk_cmd_buffer *cmdbuf, uint64_t cmds,
    struct panvk_precomp_ctx precomp_ctx = panvk_per_arch(precomp_cs)(cmdbuf);
    panlib_jm_draw_stats_struct(&precomp_ctx, panlib_1d(1),
                                PANLIB_BARRIER_JM_BARRIER, args);
+   /* Across batches too: no vtc_indep (as the XFB/PGQ counters). */
+   if (cmdbuf->cur_batch)
+      cmdbuf->cur_batch->no_frag_dep = false;
 }
 
 static void
@@ -2693,6 +2696,8 @@ jm_gs_stats(struct panvk_cmd_buffer *cmdbuf, const struct panvk_draw_info *rast)
       &precomp_ctx, panlib_1d(1), PANLIB_BARRIER_JM_BARRIER, args,
       rast->index.index_size != 0,
       rast->index.index_size ? util_logbase2(rast->index.index_size) : 0);
+   if (cmdbuf->cur_batch) /* see jm_draw_stats() */
+      cmdbuf->cur_batch->no_frag_dep = false;
 }
 
 static bool

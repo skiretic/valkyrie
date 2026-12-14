@@ -349,7 +349,8 @@ panvk_per_arch(CmdBeginQueryIndexedEXT)(VkCommandBuffer commandBuffer,
     * above (vtc_indep in panvk_queue_submit_batch()): the counter updates
     * after it, the add at End included, are ordered after that batch. */
    if (pool->vk.query_type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT ||
-       pool->vk.query_type == VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT)
+       pool->vk.query_type == VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT ||
+       pool->vk.query_type == VK_QUERY_TYPE_PIPELINE_STATISTICS)
       panvk_cmd_jm_add_frag_dep(cmd);
 #endif
 }

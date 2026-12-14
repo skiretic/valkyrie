@@ -145,6 +145,9 @@ cmd_dispatch(struct panvk_cmd_buffer *cmdbuf, struct panvk_dispatch_info *info)
             panvk_per_arch(precomp_cs)(cmdbuf);
          panlib_jm_cs_stats_struct(&precomp_ctx, panlib_1d(1),
                                    PANLIB_BARRIER_JM_BARRIER, args);
+         /* Ordered across batches too (no vtc_indep). */
+         if (cmdbuf->cur_batch)
+            cmdbuf->cur_batch->no_frag_dep = false;
       }
    }
 #endif
