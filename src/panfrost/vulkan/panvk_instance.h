@@ -58,7 +58,7 @@ struct panvk_valk_stats {
    uint64_t submits, batches, vtc_jobs, frag_jobs, bos, reissued,
       reissue_wait_ns, submit_ns, barriers, barrier_rp_splits, dep_now,
       dep_lazy, dep_lazy_resolved, rp_merges, rp_merge_splits, rp_merge_ends,
-      compute_folds, copy_merges;
+      compute_folds, copy_merges, copy_merge_no_window, copy_merge_fs_unknown;
 };
 
 extern bool panvk_valk_stats_on;

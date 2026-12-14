@@ -1013,7 +1013,8 @@ jm_merge_barrier_ok(const VkDependencyInfo *info)
 #define JM_TRANSFER_STAGES                                                     \
    (VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT |     \
     VK_PIPELINE_STAGE_2_BLIT_BIT | VK_PIPELINE_STAGE_2_RESOLVE_BIT |          \
-    VK_PIPELINE_STAGE_2_CLEAR_BIT)
+    VK_PIPELINE_STAGE_2_CLEAR_BIT |                                            \
+    VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_COPY_BIT_KHR)
 
 static bool
 jm_copy_barrier_ok(const VkDependencyInfo *info, bool before)
@@ -1087,9 +1088,16 @@ panvk_per_arch(cmd_jm_copy_merge_begin)(struct panvk_cmd_buffer *cmdbuf,
    const struct panvk_rendering_state *render = &cmdbuf->state.gfx.render;
 
    m->copy_append = false;
-   if (PANVK_DEBUG(NO_COPY_MERGE) || !m->open || !m->copy_window ||
-       !cmdbuf->cur_batch || m->fs_unknown || info->regionCount > 8)
+   if (PANVK_DEBUG(NO_COPY_MERGE) || !m->open)
       return;
+   if (!m->copy_window || !cmdbuf->cur_batch || info->regionCount > 8) {
+      VALK_STAT_ADD(copy_merge_no_window, 1);
+      return;
+   }
+   if (m->fs_unknown) {
+      VALK_STAT_ADD(copy_merge_fs_unknown, 1);
+      return;
+   }
 
    /* Attachments of the open pass: their memory is written when the
     * fragment job runs, after the copy. */
