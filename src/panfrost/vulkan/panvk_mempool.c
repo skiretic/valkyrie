@@ -20,6 +20,25 @@ panvk_bo_pool_cleanup(struct panvk_bo_pool *bo_pool)
    }
 }
 
+void
+panvk_bo_pool_trim(struct panvk_bo_pool *bo_pool, uint64_t max_bytes)
+{
+   uint64_t total = 0;
+
+   list_for_each_entry(struct panvk_priv_bo, bo, &bo_pool->free_bos, node)
+      total += pan_kmod_bo_size(bo->bo);
+
+   /* Reset splices returned BOs to the tail: the head is the oldest. */
+   list_for_each_entry_safe(struct panvk_priv_bo, bo, &bo_pool->free_bos,
+                            node) {
+      if (total <= max_bytes)
+         break;
+      total -= pan_kmod_bo_size(bo->bo);
+      list_del(&bo->node);
+      panvk_priv_bo_unref(bo);
+   }
+}
+
 /* Knockoff u_upload_mgr. Uploads wherever we left off, allocating new entries
  * when needed.
  *
