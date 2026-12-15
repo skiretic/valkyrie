@@ -3273,8 +3273,18 @@ jm_merge_sig(const struct panvk_cmd_buffer *cmdbuf,
          return false;
    }
 
-   return jm_merge_att_sig(info->pDepthAttachment, &sig->att[MAX_RTS]) &&
-          jm_merge_att_sig(info->pStencilAttachment, &sig->att[MAX_RTS + 1]);
+   if (!jm_merge_att_sig(info->pDepthAttachment, &sig->att[MAX_RTS]) ||
+       !jm_merge_att_sig(info->pStencilAttachment, &sig->att[MAX_RTS + 1]))
+      return false;
+
+   /* A pass without attachments takes its sample count from its first draw
+    * (rasterizationSamples, see prepare_draw()); two such passes may use
+    * different counts, so they never merge. */
+   for (uint32_t i = 0; i < ARRAY_SIZE(sig->att); i++) {
+      if (sig->att[i].view != VK_NULL_HANDLE)
+         return true;
+   }
+   return false;
 }
 
 /* CmdBeginRendering: continue the batch the previous pass left open if this
