@@ -296,7 +296,7 @@ panvk_per_arch(CmdBeginQueryIndexedEXT)(VkCommandBuffer commandBuffer,
    }
 #if PAN_ARCH == 9
    /* LOCAL (Valkyrie, RP4-71): libpoly's pre-GS program of each draw adds
-    * to the two counters (32-bit adds into the low words). */
+    * to the two counters (64-bit adds). */
    case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT: {
       assert(index < 4);
       for (unsigned i = 0; i < pool->reports_per_query; i++) {
@@ -431,7 +431,7 @@ panvk_per_arch(CmdEndQueryIndexedEXT)(VkCommandBuffer commandBuffer,
             panvk_per_arch(precomp_cs)(cmd);
          const struct panlib_jm_pgq_add_args args = {
             .counter = panvk_query_report_dev_addr(pool, query),
-            .value = (uint32_t)direct,
+            .value = direct,
          };
          panlib_jm_pgq_add_struct(
             &precomp_ctx, panlib_1d_with_jm_deps(1, batch->jm_xfb_last_job, 0),
