@@ -28,6 +28,19 @@
 #include "pan_format.h"
 #include "pan_props.h"
 
+/* LOCAL (Valkyrie): whether geometryShader is advertised. v9 (job manager)
+ * has libpoly GS emulation and always advertises it: Cemu needs GS with no
+ * app-side setting, and transform feedback (on by default) is built on it.
+ * The panvk_enable_gs_xfb driconf is upstream's opt-in for the CSF GS
+ * (v10+). v6/v7 have no GS implementation, so the option is ignored there. */
+static bool
+panvk_gs_enabled(const struct panvk_instance *instance)
+{
+   if (PAN_ARCH == 9)
+      return true;
+   return PAN_ARCH >= 10 && instance->drirc.misc.enable_gs_xfb;
+}
+
 /* We reserve one ubo for push constant, one for sysvals and one per-set for the
  * descriptor metadata  */
 #define RESERVED_UBO_COUNT                   6
@@ -318,9 +331,11 @@ panvk_per_arch(get_physical_device_features)(
       .fullDrawIndexUint32 = true,
       .imageCubeArray = true,
       .independentBlend = true,
-      /* LOCAL (Valkyrie): libpoly GS on the v9 job manager, direct draws
-       * (panvk_cmd_draw()). */
-      .geometryShader = PAN_ARCH == 9 || instance->drirc.misc.enable_gs_xfb,
+      /* LOCAL (Valkyrie): libpoly GS on the v9 job manager, always on
+       * there. The panvk_enable_gs_xfb driconf only applies to the CSF archs
+       * (v10+), the only others with a GS implementation; on v6/v7 it would
+       * advertise GS with nothing behind it (see panvk_gs_enabled()). */
+      .geometryShader = panvk_gs_enabled(instance),
       .tessellationShader = false,
       .sampleRateShading = true,
       .dualSrcBlend = true,
@@ -352,8 +367,7 @@ panvk_per_arch(get_physical_device_features)(
          (PAN_ARCH >= 13 && instance->drirc.misc.enable_vertex_pipeline_stores_atomics) ||
          instance->drirc.misc.force_enable_shader_atomics,
       .fragmentStoresAndAtomics = true,
-      .shaderTessellationAndGeometryPointSize =
-        PAN_ARCH == 9 || instance->drirc.misc.enable_gs_xfb,
+      .shaderTessellationAndGeometryPointSize = panvk_gs_enabled(instance),
       .shaderImageGatherExtended = true,
       .shaderStorageImageExtendedFormats = true,
       .shaderStorageImageMultisample = false,
@@ -1496,7 +1510,7 @@ panvk_per_arch(get_physical_device_properties)(
    snprintf(properties->driverInfo, VK_MAX_DRIVER_INFO_SIZE,
             "Valkyrie " VALKYRIE_VERSION ", Mesa " PACKAGE_VERSION MESA_GIT_SHA1);
 
-   if (PAN_ARCH == 9 || instance->drirc.misc.enable_gs_xfb) {
+   if (panvk_gs_enabled(instance)) {
       /* LOCAL (Valkyrie, RP4-71 M2): libpoly turns GS instancing into a
        * loop inside the shader, so v9 is not limited to the minimum 32. */
       properties->maxGeometryShaderInvocations = PAN_ARCH == 9 ? 127 : 32;

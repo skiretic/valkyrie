@@ -4529,6 +4529,15 @@ jm_predicate_indirect(struct panvk_cmd_buffer *cmdbuf,
    const uint32_t words = indexed ? 5 : 4;
    const uint32_t max_draw_count = draw->info.indirect.draw_count;
 
+   /* Each of the maxDrawCount commands is a full draw on the CPU side
+    * (jobs, descriptors, a batch split every ~1K), whatever the count. */
+   if (max_draw_count > 65536) {
+      mesa_logw_once("panvk/v9: vkCmdDraw*IndirectCount with maxDrawCount "
+                     "%u: every command up to maxDrawCount is emitted, "
+                     "this is slow and uses a lot of memory",
+                     max_draw_count);
+   }
+
    struct pan_ptr out = panvk_cmd_alloc_dev_mem(
       cmdbuf, desc, (size_t)max_draw_count * words * sizeof(uint32_t), 4);
    if (!out.gpu)
@@ -4571,10 +4580,12 @@ panvk_cmd_draw_indirect(struct panvk_cmd_buffer *cmdbuf,
 
    uint64_t cmds = draw->info.indirect.buffer_dev_addr;
    uint32_t stride = draw->info.indirect.stride;
+   const struct panvk_batch *pred_batch = NULL;
    if (draw->info.indirect.count_buffer_dev_addr) {
       cmds = jm_predicate_indirect(cmdbuf, draw, &stride);
       if (!cmds)
          return;
+      pred_batch = cmdbuf->cur_batch;
    }
 
    /* LOCAL (Valkyrie, RP4-71): pipeline statistics of all commands. */
@@ -4599,6 +4610,12 @@ panvk_cmd_draw_indirect(struct panvk_cmd_buffer *cmdbuf,
          jm_draw_gs_indirect(cmdbuf, &one);
       else
          jm_draw_indirect(cmdbuf, &one, 0);
+
+      /* A batch the loop split off reads the commands that
+       * jm_predicate_indirect() wrote in an earlier batch: it must not run
+       * ahead of it (vtc_indep, see panvk_queue_submit_batch()). */
+      if (pred_batch && cmdbuf->cur_batch != pred_batch)
+         cmdbuf->cur_batch->no_frag_dep = false;
    }
 
    if (cmdbuf->state.gfx.sysvals.vs.draw_id != 0) {
