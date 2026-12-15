@@ -77,6 +77,11 @@ struct panvk_draw_data {
    uint64_t jm_poly_est;
    /* Output: the batch jm_draw_indirect() put the draw in. */
    struct panvk_batch *jm_batch;
+
+   /* LOCAL (Valkyrie, RP4-72): with a GS bound, the vertex invocations of
+    * its rasterization draw, which prepare_draw() charges to the batch's
+    * tiler heap budget instead of the API draw's (0 = nothing to charge). */
+   uint64_t jm_rast_vertices;
 #endif
    union {
       uint64_t psiz;
@@ -1961,6 +1966,33 @@ jm_heap_max_vertices(const struct panvk_cmd_buffer *cmdbuf)
    return jm_heap_budget(cmdbuf) / jm_heap_bytes_per_vertex(cmdbuf);
 }
 
+/* LOCAL (Valkyrie, RP4-72): vertex invocations of the rasterization draw of
+ * a direct GS draw of count API vertices x instances: max_indices per input
+ * primitive for every GS shape (poly_gs_rast_vertices() x
+ * poly_gs_rast_instances()), in 64 bits. Without a GS, the API invocations. */
+static uint64_t
+jm_draw_heap_vertices(const struct panvk_cmd_buffer *cmdbuf,
+                      enum mesa_prim prim, uint32_t count, uint32_t instances)
+{
+   const struct panvk_shader *gs = cmdbuf->state.gfx.gs.shader;
+
+   if (!gs)
+      return (uint64_t)count * instances;
+
+   return (uint64_t)gs->gs_info.max_indices *
+          u_decomposed_prims_for_vertices(prim, MIN2(count, INT32_MAX)) *
+          instances;
+}
+
+/* LOCAL (Valkyrie, RP4-72): what an indirect GS draw is charged (its output
+ * is only known on the GPU): 1/64 of the budget, so at most 64 of them share
+ * a batch. */
+static uint64_t
+jm_gs_indirect_rast_vertices(const struct panvk_cmd_buffer *cmdbuf)
+{
+   return MAX2(jm_heap_max_vertices(cmdbuf) / 64, 1);
+}
+
 /* LOCAL (Valkyrie, RP4-72): poly heap bytes one batch's GS draws may take
  * (estimated, see jm_gs_poly_est()). The heap is reset once per batch, so a
  * batch past this closes; what the estimate misses (indirect draws) is
@@ -1994,8 +2026,8 @@ jm_draw_instance_split_ok(const struct panvk_cmd_buffer *cmdbuf)
 /* Whether a direct draw of count vertices/indices can be cut into vertex
  * ranges of *step (plus *overlap shared vertices) without changing what is
  * drawn: list and strip topologies only, no primitive restart, no geometry
- * shader, and no fragment shader reading gl_PrimitiveID (it would restart at
- * zero in each range). */
+ * shader reading gl_PrimitiveIDIn, and no fragment shader reading
+ * gl_PrimitiveID (it would restart at zero in each range). */
 static bool
 jm_draw_vertex_split(const struct panvk_cmd_buffer *cmdbuf, bool indexed,
                      uint64_t max_vertices, uint32_t *step,
@@ -2036,7 +2068,11 @@ jm_draw_vertex_split(const struct panvk_cmd_buffer *cmdbuf, bool indexed,
    if (indexed && ia->primitive_restart_enable)
       return false;
 
-   if (cmdbuf->state.gfx.gs.shader)
+   /* LOCAL (Valkyrie, RP4-72): a GS that does not read gl_PrimitiveIDIn
+    * sees the same primitives in ranges; max_vertices then counts API
+    * vertices (see the CmdDraw split). */
+   if (cmdbuf->state.gfx.gs.shader &&
+       cmdbuf->state.gfx.gs.shader->gs_info.reads_primitive_id)
       return false;
 
    const struct panvk_shader_variant *fs =
@@ -2899,11 +2935,17 @@ prepare_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
 
 #if PAN_ARCH == 9
    /* Direct draws only (is_indirect_draw() also covers direct indexed
-    * draws, whose vertex.count is the index count). */
-   if (!draw->info.indirect.buffer_dev_addr &&
+    * draws, whose vertex.count is the index count). LOCAL (Valkyrie,
+    * RP4-72): a GS draw is charged what its rasterization draw shades
+    * (jm_rast_vertices, set by the GS paths for direct and indirect GS
+    * draws), not the API vertices, which can be far fewer. */
+   const bool gs_draw = cmdbuf->state.gfx.gs.shader != NULL;
+   if ((gs_draw ? draw->jm_rast_vertices != 0
+                : !draw->info.indirect.buffer_dev_addr) &&
        !rs->rasterizer_discard_enable) {
-      uint64_t est = (uint64_t)draw->info.vertex.count *
-                     draw->info.instance.count *
+      uint64_t est = (gs_draw ? draw->jm_rast_vertices
+                              : (uint64_t)draw->info.vertex.count *
+                                   draw->info.instance.count) *
                      jm_heap_bytes_per_vertex(cmdbuf);
 
       if (batch->jm_heap_est &&
@@ -3743,6 +3785,11 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
       result = jm_prepare_poly(cmdbuf, &draw->info);
       if (result != VK_SUCCESS)
          return;
+
+      /* LOCAL (Valkyrie, RP4-72): charged by prepare_draw(). */
+      draw->jm_rast_vertices = jm_draw_heap_vertices(
+         cmdbuf, draw->info.prim, draw->info.vertex.count,
+         draw->info.instance.count);
    }
 #endif
 
@@ -4158,6 +4205,11 @@ jm_draw_gs_indirect(struct panvk_cmd_buffer *cmdbuf,
 
    /* LOCAL (Valkyrie, RP4-72) */
    draw->jm_poly_est = jm_gs_poly_est(cmdbuf, &in_info);
+   draw->jm_rast_vertices =
+      in_info.indirect.buffer_dev_addr
+         ? jm_gs_indirect_rast_vertices(cmdbuf)
+         : jm_draw_heap_vertices(cmdbuf, in_info.prim, in_info.vertex.count,
+                                 in_info.instance.count);
 
    result = prepare_draw(cmdbuf, draw);
    if (result != VK_SUCCESS)
@@ -4730,12 +4782,20 @@ panvk_per_arch(CmdDraw)(VkCommandBuffer commandBuffer, uint32_t vertexCount,
 #if PAN_ARCH == 9
    /* LOCAL (Valkyrie V5): cut draws larger than a tiler heap, see
     * jm_heap_budget(). */
+   /* LOCAL (Valkyrie, RP4-72): with a GS, the rasterization draw's
+    * vertices count (jm_draw_heap_vertices()); vertex ranges are then sized
+    * in API vertices, max_indices rasterization vertices each at most. */
    uint64_t max_vertices = jm_heap_max_vertices(cmdbuf);
+   const enum mesa_prim api_prim = panvk_get_client_prim(cmdbuf);
+   const struct panvk_shader *api_gs = cmdbuf->state.gfx.gs.shader;
    uint32_t step, overlap;
-   if ((uint64_t)vertexCount * instanceCount > max_vertices) {
+   if (jm_draw_heap_vertices(cmdbuf, api_prim, vertexCount, instanceCount) >
+       max_vertices) {
       bool inst_ok = jm_draw_instance_split_ok(cmdbuf);
-      if (inst_ok && vertexCount <= max_vertices) {
-         uint32_t inst_step = max_vertices / vertexCount;
+      const uint64_t per_inst =
+         jm_draw_heap_vertices(cmdbuf, api_prim, vertexCount, 1);
+      if (inst_ok && per_inst && per_inst <= max_vertices) {
+         uint32_t inst_step = max_vertices / per_inst;
          for (uint32_t i = 0; i < instanceCount; i += inst_step)
             panvk_per_arch(CmdDraw)(commandBuffer, vertexCount,
                                     MIN2(inst_step, instanceCount - i),
@@ -4746,7 +4806,10 @@ panvk_per_arch(CmdDraw)(VkCommandBuffer commandBuffer, uint32_t vertexCount,
        * made the point-list attrib_divisor cases of draw.renderpass.instanced
        * fail (tested with a forced 64 KiB budget). */
       uint32_t per = 1;
-      if (inst_ok && jm_draw_vertex_split(cmdbuf, false, max_vertices, &step,
+      const uint64_t max_range =
+         api_gs ? max_vertices / MAX2(api_gs->gs_info.max_indices, 1)
+                : max_vertices;
+      if (inst_ok && jm_draw_vertex_split(cmdbuf, false, max_range, &step,
                                           &overlap)) {
          for (uint32_t i = 0; i < instanceCount; i += per) {
             for (uint32_t v = 0; v + overlap < vertexCount; v += step)
@@ -4879,12 +4942,18 @@ panvk_per_arch(CmdDrawIndexed)(VkCommandBuffer commandBuffer,
 #if PAN_ARCH == 9
    /* LOCAL (Valkyrie V5): cut draws larger than a tiler heap, see
     * jm_heap_budget(). */
+   /* LOCAL (Valkyrie, RP4-72): GS draws as in CmdDraw. */
    uint64_t max_vertices = jm_heap_max_vertices(cmdbuf);
+   const enum mesa_prim api_prim = panvk_get_client_prim(cmdbuf);
+   const struct panvk_shader *api_gs = cmdbuf->state.gfx.gs.shader;
    uint32_t step, overlap;
-   if ((uint64_t)indexCount * instanceCount > max_vertices) {
+   if (jm_draw_heap_vertices(cmdbuf, api_prim, indexCount, instanceCount) >
+       max_vertices) {
       bool inst_ok = jm_draw_instance_split_ok(cmdbuf);
-      if (inst_ok && indexCount <= max_vertices) {
-         uint32_t inst_step = max_vertices / indexCount;
+      const uint64_t per_inst =
+         jm_draw_heap_vertices(cmdbuf, api_prim, indexCount, 1);
+      if (inst_ok && per_inst && per_inst <= max_vertices) {
+         uint32_t inst_step = max_vertices / per_inst;
          for (uint32_t i = 0; i < instanceCount; i += inst_step)
             panvk_per_arch(CmdDrawIndexed)(
                commandBuffer, indexCount, MIN2(inst_step, instanceCount - i),
@@ -4893,7 +4962,10 @@ panvk_per_arch(CmdDrawIndexed)(VkCommandBuffer commandBuffer,
       }
       /* Not with divisor attributes, see CmdDraw. */
       uint32_t per = 1;
-      if (inst_ok && jm_draw_vertex_split(cmdbuf, true, max_vertices, &step,
+      const uint64_t max_range =
+         api_gs ? max_vertices / MAX2(api_gs->gs_info.max_indices, 1)
+                : max_vertices;
+      if (inst_ok && jm_draw_vertex_split(cmdbuf, true, max_range, &step,
                                           &overlap)) {
          for (uint32_t i = 0; i < instanceCount; i += per) {
             for (uint32_t v = 0; v + overlap < indexCount; v += step)
