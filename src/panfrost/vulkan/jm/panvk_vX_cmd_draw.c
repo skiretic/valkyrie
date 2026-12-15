@@ -3800,9 +3800,13 @@ jm_draw_indirect(struct panvk_cmd_buffer *cmdbuf,
    if (result != VK_SUCCESS)
       return;
 
-   /* A new batch runs after the one holding first_dep. */
-   if (cmdbuf->cur_batch != first_dep_batch)
+   /* A new batch runs after the one holding first_dep, as long as it is
+    * not vtc_indep (panvk_queue_submit_batch()). */
+   if (cmdbuf->cur_batch != first_dep_batch) {
+      if (first_dep)
+         cmdbuf->cur_batch->no_frag_dep = false;
       first_dep = 0;
+   }
 
    const uint32_t attribs_mask =
       cmdbuf->state.gfx.vi.attribs_changing_on_base_instance;
@@ -4170,9 +4174,13 @@ jm_draw_gs_indirect(struct panvk_cmd_buffer *cmdbuf,
       .max_indices = gsi->max_indices,
       .shape = gsi->shape,
    };
-   /* LOCAL (Valkyrie, RP4-71): the byte-count kernel that wrote the draw. */
+   /* LOCAL (Valkyrie, RP4-71): the byte-count kernel that wrote the draw.
+    * In an earlier batch (the draw split it), this batch must not be
+    * vtc_indep. */
    const unsigned first_dep = draw->jm_first_dep_batch == batch
                                  ? draw->jm_first_dep : 0;
+   if (draw->jm_first_dep_batch && draw->jm_first_dep_batch != batch)
+      batch->no_frag_dep = false;
    panlib_jm_gs_setup_indirect_struct(&precomp_ctx,
                                       panlib_1d_with_jm_deps(1, dep, first_dep),
                                       PANLIB_BARRIER_JM_SUPPRESS_PREFETCH,
