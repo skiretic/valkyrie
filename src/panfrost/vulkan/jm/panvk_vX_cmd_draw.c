@@ -4244,6 +4244,15 @@ jm_predicate_indirect(struct panvk_cmd_buffer *cmdbuf,
    const uint32_t words = indexed ? 5 : 4;
    const uint32_t max_draw_count = draw->info.indirect.draw_count;
 
+   /* Each of the maxDrawCount commands is a full draw on the CPU side
+    * (jobs, descriptors, a batch split every ~1K), whatever the count. */
+   if (max_draw_count > 65536) {
+      mesa_logw_once("panvk/v9: vkCmdDraw*IndirectCount with maxDrawCount "
+                     "%u: every command up to maxDrawCount is emitted, "
+                     "this is slow and uses a lot of memory",
+                     max_draw_count);
+   }
+
    struct pan_ptr out = panvk_cmd_alloc_dev_mem(
       cmdbuf, desc, (size_t)max_draw_count * words * sizeof(uint32_t), 4);
    if (!out.gpu)
