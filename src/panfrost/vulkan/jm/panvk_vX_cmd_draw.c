@@ -3568,6 +3568,38 @@ jm_merge_record_draw(struct panvk_cmd_buffer *cmdbuf)
    m->written_cur |= w;
 }
 
+/* A pass that may start a merged batch: its loadOp CLEAR attachments are
+ * written by the batch's fragment job like the draws' outputs, so a later
+ * pass of the batch that samples one must split the batch too (pass 1 only
+ * clears and stores the depth, pass 2 loads it in GENERAL layout and samples
+ * it). Merged passes always LOAD, so only the first pass of a batch clears.
+ * Writing the same attachment again needs no split: only reads count in
+ * jm_merge_draw_hazard(). */
+static void
+jm_merge_record_clears(struct panvk_cmd_buffer *cmdbuf,
+                       const VkRenderingInfo *info)
+{
+   struct panvk_cmd_buffer_jm_merge_state *m = &cmdbuf->state.jm_merge;
+   uint32_t w = 0;
+
+   for (uint32_t i = 0; i < info->colorAttachmentCount; i++) {
+      const VkRenderingAttachmentInfo *att = &info->pColorAttachments[i];
+      if (att->imageView != VK_NULL_HANDLE &&
+          att->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR)
+         w |= BITFIELD_BIT(i);
+   }
+   if (info->pDepthAttachment &&
+       info->pDepthAttachment->imageView != VK_NULL_HANDLE &&
+       info->pDepthAttachment->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR)
+      w |= JM_MERGE_Z_BIT;
+   if (info->pStencilAttachment &&
+       info->pStencilAttachment->imageView != VK_NULL_HANDLE &&
+       info->pStencilAttachment->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR)
+      w |= JM_MERGE_S_BIT;
+
+   m->written_cur |= w;
+}
+
 /* Called before every draw: split the merged batch if the draw may read
  * what an earlier pass of it wrote, then record what the draw writes. */
 static void
@@ -5210,6 +5242,11 @@ panvk_per_arch(CmdBeginRendering)(VkCommandBuffer commandBuffer,
 
    if (!cmdbuf->cur_batch)
       panvk_per_arch(cmd_open_batch)(cmdbuf);
+
+#if PAN_ARCH == 9
+   if (!resuming && cmdbuf->state.jm_merge.sig_valid)
+      jm_merge_record_clears(cmdbuf, pRenderingInfo);
+#endif
 
    state->render.in_render_pass = true;
 }
