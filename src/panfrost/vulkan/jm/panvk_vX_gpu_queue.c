@@ -1028,8 +1028,50 @@ panvk_per_arch(gpu_queue_check_status)(struct vk_queue *vk_queue)
  * submit that waits for an event nothing has set yet (no fence, not set by an
  * earlier command of the same call) also waits for the next value of it.
  * vkSetEvent signals the syncobj first, then the semaphore, which flushes
- * the queue. Not when submits are already held on the queue: one of them may
- * set the event on the GPU, and the host would never set it. */
+ * the queue.
+ *
+ * Whether the syncobj has a fence when the submit reaches the kernel depends
+ * on the event operations that run before it in queue order: those of the
+ * submits already held on the queue, then those of the earlier batches of
+ * this call (panvk_signal_event_syncobjs() runs them when each batch is
+ * submitted). The last SET or RESET of the event among them decides: a SET
+ * gives it a fence (no host wait, the host may never set it), a RESET drops
+ * the fence (host wait, whatever the syncobj holds now). With neither, the
+ * syncobj as it is now decides. */
+struct panvk_event_queue_op {
+   struct panvk_event *event;
+   bool set;
+};
+
+static struct panvk_event_queue_op *
+panvk_find_event_op(struct util_dynarray *ops, const struct panvk_event *event)
+{
+   util_dynarray_foreach(ops, struct panvk_event_queue_op, q) {
+      if (q->event == event)
+         return q;
+   }
+   return NULL;
+}
+
+/* Records op if it is a SET/RESET: the last one per event, in queue order. */
+static void
+panvk_record_event_op(struct util_dynarray *ops,
+                      const struct panvk_cmd_event_op *op)
+{
+   if (op->type == PANVK_EVENT_OP_WAIT)
+      return;
+
+   const struct panvk_event_queue_op q = {
+      .event = op->event,
+      .set = op->type == PANVK_EVENT_OP_SET,
+   };
+   struct panvk_event_queue_op *prev = panvk_find_event_op(ops, op->event);
+   if (prev)
+      *prev = q;
+   else
+      util_dynarray_append(ops, q);
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 panvk_per_arch(QueueSubmit2)(VkQueue _queue, uint32_t submitCount,
                              const VkSubmitInfo2 *pSubmits, VkFence _fence)
@@ -1041,17 +1083,31 @@ panvk_per_arch(QueueSubmit2)(VkQueue _queue, uint32_t submitCount,
        vk_queue->submit.mode == VK_QUEUE_SUBMIT_MODE_IMMEDIATE)
       return vk_common_QueueSubmit2(_queue, submitCount, pSubmits, _fence);
 
-   mtx_lock(&vk_queue->submit.mutex);
-   bool held = !list_is_empty(&vk_queue->submit.submits);
-   mtx_unlock(&vk_queue->submit.mutex);
-   if (held)
-      return vk_common_QueueSubmit2(_queue, submitCount, pSubmits, _fence);
-
-   struct util_dynarray set_events, extra;
+   struct util_dynarray queue_ops, extra;
    uint32_t extra_end[submitCount];
 
-   util_dynarray_init(&set_events, NULL);
+   util_dynarray_init(&queue_ops, NULL);
    util_dynarray_init(&extra, NULL);
+
+   /* The submits held on the queue run first. A held submit stays on the
+    * list until the driver submit of it has returned (vk_queue_flush(),
+    * vk_queue_submit_thread_func()), so none is missed. */
+   mtx_lock(&vk_queue->submit.mutex);
+   list_for_each_entry(struct vk_queue_submit, held, &vk_queue->submit.submits,
+                       link) {
+      for (uint32_t c = 0; c < held->command_buffer_count; c++) {
+         const struct panvk_cmd_buffer *cmdbuf = container_of(
+            held->command_buffers[c], struct panvk_cmd_buffer, vk);
+
+         list_for_each_entry(struct panvk_batch, batch, &cmdbuf->batches,
+                             node) {
+            util_dynarray_foreach(&batch->event_ops,
+                                  struct panvk_cmd_event_op, op)
+               panvk_record_event_op(&queue_ops, op);
+         }
+      }
+   }
+   mtx_unlock(&vk_queue->submit.mutex);
 
    for (uint32_t i = 0; i < submitCount; i++) {
       for (uint32_t c = 0; c < pSubmits[i].commandBufferInfoCount; c++) {
@@ -1064,23 +1120,16 @@ panvk_per_arch(QueueSubmit2)(VkQueue _queue, uint32_t submitCount,
                                   struct panvk_cmd_event_op, op) {
                struct panvk_event *event = op->event;
 
-               if (op->type == PANVK_EVENT_OP_SET) {
-                  util_dynarray_append(&set_events, event);
+               /* Waits of a batch come before its SET/RESET (both close
+                * the batch), so this is the queue order. */
+               if (op->type != PANVK_EVENT_OP_WAIT) {
+                  panvk_record_event_op(&queue_ops, op);
                   continue;
                }
 
-               bool set_before = false;
-               util_dynarray_foreach(&set_events, struct panvk_event *, ev) {
-                  if (*ev != event)
-                     continue;
-                  /* A reset makes it unset again. */
-                  if (op->type == PANVK_EVENT_OP_RESET)
-                     *ev = NULL;
-                  else
-                     set_before = true;
-               }
-
-               if (op->type != PANVK_EVENT_OP_WAIT || set_before)
+               const struct panvk_event_queue_op *prev =
+                  panvk_find_event_op(&queue_ops, event);
+               if (prev && prev->set)
                   continue;
 
                /* Read before the syncobj, see panvk_per_arch(SetEvent). */
@@ -1090,9 +1139,11 @@ panvk_per_arch(QueueSubmit2)(VkQueue _queue, uint32_t submitCount,
                 * signaled or not, and fails (EINVAL) when it has none. A
                 * zero-timeout DRM_IOCTL_SYNCOBJ_WAIT can't tell: it refuses
                 * WAIT_AVAILABLE (timeline waits only) and times out on a
-                * pending fence too. */
+                * pending fence too. A RESET before the wait drops the fence
+                * the syncobj has now. */
                int fd = -1;
-               if (!pan_kmod_sync_export_file(dev->kmod.dev, event->syncobj,
+               if (!prev &&
+                   !pan_kmod_sync_export_file(dev->kmod.dev, event->syncobj,
                                               &fd)) {
                   close(fd);
                   continue;
@@ -1111,7 +1162,7 @@ panvk_per_arch(QueueSubmit2)(VkQueue _queue, uint32_t submitCount,
       extra_end[i] = util_dynarray_num_elements(&extra, VkSemaphoreSubmitInfo);
    }
 
-   util_dynarray_fini(&set_events);
+   util_dynarray_fini(&queue_ops);
 
    if (!util_dynarray_num_elements(&extra, VkSemaphoreSubmitInfo)) {
       util_dynarray_fini(&extra);
