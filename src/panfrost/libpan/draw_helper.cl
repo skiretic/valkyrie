@@ -352,15 +352,19 @@ panlib_draw_index_range_helper(global VkDrawIndexedIndirectCommand *cmd,
 /* LOCAL (Valkyrie, RP4-71): transform feedback on v9 JM. */
 
 /* vkCmdBeginTransformFeedbackEXT: load the byte offsets of the four buffers
- * from the counter buffers given (0 = start at 0). */
+ * from the counter buffers given (0 = start at 0), clamped to the buffer
+ * sizes so a bad counter value cannot point the stores past the buffer. */
 KERNEL(1)
 panlib_jm_xfb_begin(global uint32_t *offsets, uint64_t counter0,
-                    uint64_t counter1, uint64_t counter2, uint64_t counter3)
+                    uint64_t counter1, uint64_t counter2, uint64_t counter3,
+                    uint32_t size0, uint32_t size1, uint32_t size2,
+                    uint32_t size3)
 {
    const uint64_t c[4] = {counter0, counter1, counter2, counter3};
+   const uint32_t size[4] = {size0, size1, size2, size3};
 
    for (uint i = 0; i < 4; i++)
-      offsets[i] = c[i] ? *(global uint32_t *)c[i] : 0;
+      offsets[i] = c[i] ? min(*(global uint32_t *)c[i], size[i]) : 0;
 }
 
 /* vkCmdEndTransformFeedbackEXT: store the byte offsets to the counter
@@ -402,9 +406,10 @@ panlib_jm_xfb_byte_count(global VkDrawIndirectCommand *out,
                          uint32_t vertex_stride, uint32_t instance_count,
                          uint32_t first_instance)
 {
-   int32_t bytes = (int32_t)*counter - (int32_t)counter_offset;
+   uint32_t bytes = *counter;
 
-   out->vertexCount = bytes > 0 ? (uint32_t)bytes / vertex_stride : 0;
+   out->vertexCount =
+      bytes > counter_offset ? (bytes - counter_offset) / vertex_stride : 0;
    out->instanceCount = instance_count;
    out->firstVertex = 0;
    out->firstInstance = first_instance;
@@ -421,7 +426,7 @@ panlib_jm_xfb_byte_count(global VkDrawIndirectCommand *out,
  * panlib_update_prims_generated_query_restart does on v10+.
  */
 KERNEL(1)
-panlib_jm_pgq_draws(global uint32_t *counter, constant uint32_t *cmd,
+panlib_jm_pgq_draws(global uint64_t *counter, constant uint32_t *cmd,
                     uint32_t cmd_stride, uint32_t max_draw_count,
                     global uint32_t *draw_count_buffer, uint64_t index_buffer,
                     uint32_t index_buffer_size_el, uint32_t index_size,
@@ -431,7 +436,7 @@ panlib_jm_pgq_draws(global uint32_t *counter, constant uint32_t *cmd,
       min(*draw_count_buffer, max_draw_count) : max_draw_count;
    uint32_t restart_index =
       index_size >= 4 ? 0xffffffffu : (1u << (index_size * 8)) - 1;
-   uint32_t total = 0;
+   uint64_t total = 0;
 
    for (uint32_t d = 0; d < draw_count; d++) {
       constant uint32_t *c =
@@ -469,14 +474,14 @@ panlib_jm_pgq_draws(global uint32_t *counter, constant uint32_t *cmd,
          prims = u_decomposed_prims_for_vertices(prim, count);
       }
 
-      total += prims * instances;
+      total += (uint64_t)prims * instances;
    }
 
    *counter += total * view_count;
 }
 
 KERNEL(1)
-panlib_jm_pgq_add(global uint32_t *counter, uint32_t value)
+panlib_jm_pgq_add(global uint64_t *counter, uint64_t value)
 {
    *counter += value;
 }
@@ -484,14 +489,14 @@ panlib_jm_pgq_add(global uint32_t *counter, uint32_t value)
 /* Streams counted by both an XFB stream query and a primitives generated
  * query: the pre-GS program counted into tmp[i], add it to both. */
 KERNEL(1)
-panlib_jm_pgq_accum(global uint32_t *tmp, global uint32_t *xfbq0,
-                    global uint32_t *xfbq1, global uint32_t *xfbq2,
-                    global uint32_t *xfbq3, global uint32_t *pgq0,
-                    global uint32_t *pgq1, global uint32_t *pgq2,
-                    global uint32_t *pgq3)
+panlib_jm_pgq_accum(global uint64_t *tmp, global uint64_t *xfbq0,
+                    global uint64_t *xfbq1, global uint64_t *xfbq2,
+                    global uint64_t *xfbq3, global uint64_t *pgq0,
+                    global uint64_t *pgq1, global uint64_t *pgq2,
+                    global uint64_t *pgq3)
 {
-   global uint32_t *x[4] = {xfbq0, xfbq1, xfbq2, xfbq3};
-   global uint32_t *g[4] = {pgq0, pgq1, pgq2, pgq3};
+   global uint64_t *x[4] = {xfbq0, xfbq1, xfbq2, xfbq3};
+   global uint64_t *g[4] = {pgq0, pgq1, pgq2, pgq3};
 
    for (uint32_t i = 0; i < 4; i++) {
       if (x[i] && g[i]) {

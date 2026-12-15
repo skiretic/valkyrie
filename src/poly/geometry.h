@@ -256,9 +256,10 @@ struct poly_geometry_params {
     */
    DEVICE(uint) count_buffer;
 
-   /* Address of the primitives generated counters */
-   DEVICE(uint) prims_generated_counter[POLY_MAX_VERTEX_STREAMS];
-   DEVICE(uint) xfb_prims_generated_counter[POLY_MAX_VERTEX_STREAMS];
+   /* Address of the primitives generated counters. LOCAL (Valkyrie): 64-bit
+    * (query results are), so they do not wrap at 2^32. */
+   DEVICE(uint64_t) prims_generated_counter[POLY_MAX_VERTEX_STREAMS];
+   DEVICE(uint64_t) xfb_prims_generated_counter[POLY_MAX_VERTEX_STREAMS];
    DEVICE(uint) xfb_overflow[POLY_MAX_VERTEX_STREAMS];
    DEVICE(uint) xfb_any_overflow;
 

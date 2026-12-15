@@ -2283,10 +2283,10 @@ jm_xfb_fill_gp(struct panvk_cmd_buffer *cmdbuf,
    cmdbuf->state.gfx.xfb.pgq_tmp = 0;
    for (unsigned i = 0; i < 4; i++) {
       if (gfx->xfb.query[i] && gfx->xfb.pgq[i]) {
-         struct pan_ptr t = panvk_cmd_alloc_dev_mem(cmdbuf, desc, 16, 16);
+         struct pan_ptr t = panvk_cmd_alloc_dev_mem(cmdbuf, desc, 32, 16);
          if (!t.gpu)
             return VK_ERROR_OUT_OF_DEVICE_MEMORY;
-         memset(t.cpu, 0, 16);
+         memset(t.cpu, 0, 32);
          cmdbuf->state.gfx.xfb.pgq_tmp = t.gpu;
          break;
       }
@@ -2297,7 +2297,7 @@ jm_xfb_fill_gp(struct panvk_cmd_buffer *cmdbuf,
       const uint64_t pgq = gfx->xfb.pgq[i];
       gp->xfb_prims_generated_counter[i] = q ? q : scratch + 32;
       gp->prims_generated_counter[i] =
-         q && pgq ? gfx->xfb.pgq_tmp + i * 4 :
+         q && pgq ? gfx->xfb.pgq_tmp + i * sizeof(uint64_t) :
          q        ? q + 8 :
          pgq      ? pgq : scratch + 32;
       gp->xfb_overflow[i] = scratch + 32;
@@ -3894,9 +3894,13 @@ jm_draw_indirect(struct panvk_cmd_buffer *cmdbuf,
    if (result != VK_SUCCESS)
       return;
 
-   /* A new batch runs after the one holding first_dep. */
-   if (cmdbuf->cur_batch != first_dep_batch)
+   /* A new batch runs after the one holding first_dep, as long as it is
+    * not vtc_indep (panvk_queue_submit_batch()). */
+   if (cmdbuf->cur_batch != first_dep_batch) {
+      if (first_dep)
+         cmdbuf->cur_batch->no_frag_dep = false;
       first_dep = 0;
+   }
 
    const uint32_t attribs_mask =
       cmdbuf->state.gfx.vi.attribs_changing_on_base_instance;
@@ -4264,9 +4268,13 @@ jm_draw_gs_indirect(struct panvk_cmd_buffer *cmdbuf,
       .max_indices = gsi->max_indices,
       .shape = gsi->shape,
    };
-   /* LOCAL (Valkyrie, RP4-71): the byte-count kernel that wrote the draw. */
+   /* LOCAL (Valkyrie, RP4-71): the byte-count kernel that wrote the draw.
+    * In an earlier batch (the draw split it), this batch must not be
+    * vtc_indep. */
    const unsigned first_dep = draw->jm_first_dep_batch == batch
                                  ? draw->jm_first_dep : 0;
+   if (draw->jm_first_dep_batch && draw->jm_first_dep_batch != batch)
+      batch->no_frag_dep = false;
    panlib_jm_gs_setup_indirect_struct(&precomp_ctx,
                                       panlib_1d_with_jm_deps(1, dep, first_dep),
                                       PANLIB_BARRIER_JM_SUPPRESS_PREFETCH,
@@ -5002,7 +5010,9 @@ panvk_per_arch(CmdBindTransformFeedbackBuffersEXT)(
       assert(idx < 4);
       cmdbuf->state.gfx.xfb.addr[idx] =
          panvk_buffer_gpu_ptr(buffer, pOffsets[i]);
-      cmdbuf->state.gfx.xfb.size[idx] = MIN2(size, UINT32_MAX);
+      /* libpoly's buffer-space math is signed 32-bit: maxTransformFeedback-
+       * BufferSize = INT32_MAX. */
+      cmdbuf->state.gfx.xfb.size[idx] = MIN2(size, INT32_MAX);
    }
 }
 
@@ -5046,17 +5056,31 @@ jm_xfb_counters(VkCommandBuffer commandBuffer, uint32_t firstCounterBuffer,
       return;
 
    struct panvk_batch *batch = jm_xfb_batch(cmdbuf);
+   /* The offsets and counter buffers are updated in order across batches:
+    * no vtc_indep (as the pre-GS program, see jm_launch_gs_pre()), or a
+    * batch holding End and later non-XFB draws could store the offsets
+    * before the previous batch's last pre-GS program has bumped them. */
+   batch->no_frag_dep = false;
    struct panvk_precomp_ctx precomp_ctx = panvk_per_arch(precomp_cs)(cmdbuf);
    const struct panlib_precomp_grid grid =
       panlib_1d_with_jm_deps(1, batch->jm_xfb_last_job, 0);
 
    if (begin) {
+      /* Counter values are clamped to the bound size (a garbage value would
+       * make the GS write past the buffer); unbound buffers keep theirs. */
+      uint32_t sizes[4];
+      for (unsigned i = 0; i < 4; i++)
+         sizes[i] = gfx->xfb.addr[i] ? gfx->xfb.size[i] : UINT32_MAX;
       const struct panlib_jm_xfb_begin_args args = {
          .offsets = gfx->xfb.offsets,
          .counter0 = counters[0],
          .counter1 = counters[1],
          .counter2 = counters[2],
          .counter3 = counters[3],
+         .size0 = sizes[0],
+         .size1 = sizes[1],
+         .size2 = sizes[2],
+         .size3 = sizes[3],
       };
       panlib_jm_xfb_begin_struct(&precomp_ctx, grid, PANLIB_BARRIER_NONE,
                                  args);
@@ -5130,6 +5154,9 @@ panvk_per_arch(CmdDrawIndirectByteCountEXT)(
    }
 
    struct panvk_batch *batch = jm_xfb_batch(cmdbuf);
+   /* Reads a counter that an End of an earlier batch may store: no
+    * vtc_indep (see jm_xfb_counters()). */
+   batch->no_frag_dep = false;
    struct panvk_precomp_ctx precomp_ctx = panvk_per_arch(precomp_cs)(cmdbuf);
    const struct panlib_jm_xfb_byte_count_args args = {
       .out = cmd.gpu,

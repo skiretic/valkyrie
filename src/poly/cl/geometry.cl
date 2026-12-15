@@ -199,8 +199,11 @@ setup_xfb_buffer(global struct poly_geometry_params *p, uint i, uint stride,
     *    floor(P) <= (stride + size - xfb_offset - output_end)
     *                 // (stride * verts_per_prim)
     */
-   int numer_s = p->xfb_size[i] + (stride - max_output_end) - xfb_offset;
-   uint numer = max(numer_s, 0);
+   /* LOCAL (Valkyrie): 64-bit, so sizes and offsets of 2 GiB or more
+    * neither capture nothing nor wrap into a huge count. */
+   int64_t numer_s =
+      (int64_t)p->xfb_size[i] + stride - max_output_end - xfb_offset;
+   uint numer = min(max(numer_s, (int64_t)0), (int64_t)UINT32_MAX);
    return numer / (stride * vertices_per_prim);
 }
 
