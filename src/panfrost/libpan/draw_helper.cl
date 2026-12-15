@@ -352,15 +352,19 @@ panlib_draw_index_range_helper(global VkDrawIndexedIndirectCommand *cmd,
 /* LOCAL (Valkyrie, RP4-71): transform feedback on v9 JM. */
 
 /* vkCmdBeginTransformFeedbackEXT: load the byte offsets of the four buffers
- * from the counter buffers given (0 = start at 0). */
+ * from the counter buffers given (0 = start at 0), clamped to the buffer
+ * sizes so a bad counter value cannot point the stores past the buffer. */
 KERNEL(1)
 panlib_jm_xfb_begin(global uint32_t *offsets, uint64_t counter0,
-                    uint64_t counter1, uint64_t counter2, uint64_t counter3)
+                    uint64_t counter1, uint64_t counter2, uint64_t counter3,
+                    uint32_t size0, uint32_t size1, uint32_t size2,
+                    uint32_t size3)
 {
    const uint64_t c[4] = {counter0, counter1, counter2, counter3};
+   const uint32_t size[4] = {size0, size1, size2, size3};
 
    for (uint i = 0; i < 4; i++)
-      offsets[i] = c[i] ? *(global uint32_t *)c[i] : 0;
+      offsets[i] = c[i] ? min(*(global uint32_t *)c[i], size[i]) : 0;
 }
 
 /* vkCmdEndTransformFeedbackEXT: store the byte offsets to the counter
@@ -402,9 +406,10 @@ panlib_jm_xfb_byte_count(global VkDrawIndirectCommand *out,
                          uint32_t vertex_stride, uint32_t instance_count,
                          uint32_t first_instance)
 {
-   int32_t bytes = (int32_t)*counter - (int32_t)counter_offset;
+   uint32_t bytes = *counter;
 
-   out->vertexCount = bytes > 0 ? (uint32_t)bytes / vertex_stride : 0;
+   out->vertexCount =
+      bytes > counter_offset ? (bytes - counter_offset) / vertex_stride : 0;
    out->instanceCount = instance_count;
    out->firstVertex = 0;
    out->firstInstance = first_instance;

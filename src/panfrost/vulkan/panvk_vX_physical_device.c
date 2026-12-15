@@ -1368,7 +1368,7 @@ panvk_per_arch(get_physical_device_properties)(
        * as Honeykrisp. */
       .maxTransformFeedbackStreams = 4,
       .maxTransformFeedbackBuffers = 4,
-      .maxTransformFeedbackBufferSize = UINT32_MAX,
+      .maxTransformFeedbackBufferSize = INT32_MAX,
       .maxTransformFeedbackStreamDataSize = 2048,
       .maxTransformFeedbackBufferDataSize = 512,
       .maxTransformFeedbackBufferDataStride = 2048,

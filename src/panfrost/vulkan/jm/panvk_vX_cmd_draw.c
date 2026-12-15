@@ -4916,7 +4916,9 @@ panvk_per_arch(CmdBindTransformFeedbackBuffersEXT)(
       assert(idx < 4);
       cmdbuf->state.gfx.xfb.addr[idx] =
          panvk_buffer_gpu_ptr(buffer, pOffsets[i]);
-      cmdbuf->state.gfx.xfb.size[idx] = MIN2(size, UINT32_MAX);
+      /* libpoly's buffer-space math is signed 32-bit: maxTransformFeedback-
+       * BufferSize = INT32_MAX. */
+      cmdbuf->state.gfx.xfb.size[idx] = MIN2(size, INT32_MAX);
    }
 }
 
@@ -4970,12 +4972,21 @@ jm_xfb_counters(VkCommandBuffer commandBuffer, uint32_t firstCounterBuffer,
       panlib_1d_with_jm_deps(1, batch->jm_xfb_last_job, 0);
 
    if (begin) {
+      /* Counter values are clamped to the bound size (a garbage value would
+       * make the GS write past the buffer); unbound buffers keep theirs. */
+      uint32_t sizes[4];
+      for (unsigned i = 0; i < 4; i++)
+         sizes[i] = gfx->xfb.addr[i] ? gfx->xfb.size[i] : UINT32_MAX;
       const struct panlib_jm_xfb_begin_args args = {
          .offsets = gfx->xfb.offsets,
          .counter0 = counters[0],
          .counter1 = counters[1],
          .counter2 = counters[2],
          .counter3 = counters[3],
+         .size0 = sizes[0],
+         .size1 = sizes[1],
+         .size2 = sizes[2],
+         .size3 = sizes[3],
       };
       panlib_jm_xfb_begin_struct(&precomp_ctx, grid, PANLIB_BARRIER_NONE,
                                  args);
