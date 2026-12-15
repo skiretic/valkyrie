@@ -71,6 +71,17 @@ struct panvk_draw_data {
     * wait on (the vkCmdDrawIndirectByteCountEXT kernel), 0 = none. */
    unsigned jm_first_dep;
    struct panvk_batch *jm_first_dep_batch;
+
+   /* LOCAL (Valkyrie, RP4-72): poly heap bytes this GS draw allocates (an
+    * estimate), charged to the batch by prepare_draw(). */
+   uint64_t jm_poly_est;
+   /* Output: the batch jm_draw_indirect() put the draw in. */
+   struct panvk_batch *jm_batch;
+
+   /* LOCAL (Valkyrie, RP4-72): with a GS bound, the vertex invocations of
+    * its rasterization draw, which prepare_draw() charges to the batch's
+    * tiler heap budget instead of the API draw's (0 = nothing to charge). */
+   uint64_t jm_rast_vertices;
 #endif
    union {
       uint64_t psiz;
@@ -1955,6 +1966,46 @@ jm_heap_max_vertices(const struct panvk_cmd_buffer *cmdbuf)
    return jm_heap_budget(cmdbuf) / jm_heap_bytes_per_vertex(cmdbuf);
 }
 
+/* LOCAL (Valkyrie, RP4-72): vertex invocations of the rasterization draw of
+ * a direct GS draw of count API vertices x instances: max_indices per input
+ * primitive for every GS shape (poly_gs_rast_vertices() x
+ * poly_gs_rast_instances()), in 64 bits. Without a GS, the API invocations. */
+static uint64_t
+jm_draw_heap_vertices(const struct panvk_cmd_buffer *cmdbuf,
+                      enum mesa_prim prim, uint32_t count, uint32_t instances)
+{
+   const struct panvk_shader *gs = cmdbuf->state.gfx.gs.shader;
+
+   if (!gs)
+      return (uint64_t)count * instances;
+
+   return (uint64_t)gs->gs_info.max_indices *
+          u_decomposed_prims_for_vertices(prim, MIN2(count, INT32_MAX)) *
+          instances;
+}
+
+/* LOCAL (Valkyrie, RP4-72): what an indirect GS draw is charged (its output
+ * is only known on the GPU): 1/64 of the budget, so at most 64 of them share
+ * a batch. */
+static uint64_t
+jm_gs_indirect_rast_vertices(const struct panvk_cmd_buffer *cmdbuf)
+{
+   return MAX2(jm_heap_max_vertices(cmdbuf) / 64, 1);
+}
+
+/* LOCAL (Valkyrie, RP4-72): poly heap bytes one batch's GS draws may take
+ * (estimated, see jm_gs_poly_est()). The heap is reset once per batch, so a
+ * batch past this closes; what the estimate misses (indirect draws) is
+ * caught on the GPU: an allocation that does not fit drops the draw
+ * (poly_heap_try_alloc_offs()). */
+static uint64_t
+jm_poly_budget(const struct panvk_cmd_buffer *cmdbuf)
+{
+   const struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+
+   return dev->poly_heap.buffer->bo->size / 4 * 3;
+}
+
 /* Whether a draw can be cut into instance ranges: a per-instance attribute
  * with a divisor other than 1 reads element firstInstance +
  * (instance - firstInstance) / divisor, which a new firstInstance changes. */
@@ -1975,8 +2026,8 @@ jm_draw_instance_split_ok(const struct panvk_cmd_buffer *cmdbuf)
 /* Whether a direct draw of count vertices/indices can be cut into vertex
  * ranges of *step (plus *overlap shared vertices) without changing what is
  * drawn: list and strip topologies only, no primitive restart, no geometry
- * shader, and no fragment shader reading gl_PrimitiveID (it would restart at
- * zero in each range). */
+ * shader reading gl_PrimitiveIDIn, and no fragment shader reading
+ * gl_PrimitiveID (it would restart at zero in each range). */
 static bool
 jm_draw_vertex_split(const struct panvk_cmd_buffer *cmdbuf, bool indexed,
                      uint64_t max_vertices, uint32_t *step,
@@ -2017,7 +2068,11 @@ jm_draw_vertex_split(const struct panvk_cmd_buffer *cmdbuf, bool indexed,
    if (indexed && ia->primitive_restart_enable)
       return false;
 
-   if (cmdbuf->state.gfx.gs.shader)
+   /* LOCAL (Valkyrie, RP4-72): a GS that does not read gl_PrimitiveIDIn
+    * sees the same primitives in ranges; max_vertices then counts API
+    * vertices (see the CmdDraw split). */
+   if (cmdbuf->state.gfx.gs.shader &&
+       cmdbuf->state.gfx.gs.shader->gs_info.reads_primitive_id)
       return false;
 
    const struct panvk_shader_variant *fs =
@@ -2330,6 +2385,48 @@ jm_xfb_fill_gp(struct panvk_cmd_buffer *cmdbuf,
  */
 #define JM_GS_VS_OUT_PAD_VERTICES 64
 
+/* LOCAL (Valkyrie, RP4-72): the largest buffer a direct GS draw allocates
+ * (SW VS outputs, GS index buffer). */
+#define JM_GS_DIRECT_MAX_B (1ull << 30)
+
+/* LOCAL (Valkyrie, RP4-72): whether a direct GS draw (no primitive restart)
+ * of vertex_count x instance_count fits jm_prepare_poly()'s buffers and
+ * libpoly's 32-bit rasterization counts. Sizes in 64 bits: with
+ * maxGeometryShaderInvocations 127 max_indices can reach ~48K, and the
+ * 32-bit products wrapped to small allocations the GS then wrote past. A draw
+ * that does not fit is skipped (with a warning, once). */
+static bool
+jm_gs_direct_fits(const struct panvk_cmd_buffer *cmdbuf,
+                  const struct panvk_draw_info *draw)
+{
+   const struct panvk_shader *gs = cmdbuf->state.gfx.gs.shader;
+   const struct poly_gs_info *gsi = &gs->gs_info;
+   const struct panvk_shader_variant *vs =
+      panvk_sw_vs_variant(cmdbuf->state.gfx.vs.shader);
+   const uint64_t inst = draw->instance.count;
+   const uint64_t prims =
+      u_decomposed_prims_for_vertices(draw->prim, draw->vertex.count);
+   const uint64_t vb =
+      ((uint64_t)draw->vertex.count * inst + JM_GS_VS_OUT_PAD_VERTICES) *
+      util_bitcount64(vs->info.outputs_written) * 16;
+   const uint64_t rast = (uint64_t)gsi->max_indices * prims * inst;
+   const uint64_t ib = rast * MAX2(poly_gs_index_size(gsi->shape), 1);
+
+   if (draw->vertex.count <= INT32_MAX && prims * inst <= UINT32_MAX &&
+       rast <= UINT32_MAX && vb <= JM_GS_DIRECT_MAX_B &&
+       ib <= JM_GS_DIRECT_MAX_B)
+      return true;
+
+   static bool warned;
+   if (!warned) {
+      warned = true;
+      mesa_logw("panvk: skipping a geometry shader draw too large for the "
+                "GS buffers (%u vertices, %u instances, %u max indices)",
+                draw->vertex.count, draw->instance.count, gsi->max_indices);
+   }
+   return false;
+}
+
 static VkResult
 jm_prepare_poly(struct panvk_cmd_buffer *cmdbuf,
                 const struct panvk_draw_info *draw)
@@ -2369,10 +2466,11 @@ jm_prepare_poly(struct panvk_cmd_buffer *cmdbuf,
       poly_vertex_params_set_draw(vp, draw->vertex.count,
                                   draw->instance.count);
 
-      const uint32_t vb_size = poly_tcs_in_size(
-         draw->vertex.count * draw->instance.count +
-            JM_GS_VS_OUT_PAD_VERTICES,
-         vs->info.outputs_written);
+      /* 64 bits: jm_gs_direct_fits() bounds it. */
+      const uint64_t vb_size =
+         ((uint64_t)draw->vertex.count * draw->instance.count +
+          JM_GS_VS_OUT_PAD_VERTICES) *
+         util_bitcount64(vs->info.outputs_written) * 16;
       struct pan_ptr vb = panvk_cmd_alloc_dev_mem(cmdbuf, desc, vb_size, 16);
       if (vb_size && !vb.gpu)
          return VK_ERROR_OUT_OF_DEVICE_MEMORY;
@@ -2403,7 +2501,8 @@ jm_prepare_poly(struct panvk_cmd_buffer *cmdbuf,
    if (gsi->shape == POLY_GS_SHAPE_DYNAMIC_INDEXED && !indirect) {
       struct pan_ptr ib = panvk_cmd_alloc_dev_mem(
          cmdbuf, desc,
-         MAX2(gp->draw.index_count, 1) * poly_gs_index_size(gsi->shape),
+         (uint64_t)MAX2(gp->draw.index_count, 1) *
+            poly_gs_index_size(gsi->shape),
          poly_gs_index_size(gsi->shape));
       if (!ib.gpu)
          return VK_ERROR_OUT_OF_DEVICE_MEMORY;
@@ -2843,11 +2942,17 @@ prepare_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
 
 #if PAN_ARCH == 9
    /* Direct draws only (is_indirect_draw() also covers direct indexed
-    * draws, whose vertex.count is the index count). */
-   if (!draw->info.indirect.buffer_dev_addr &&
+    * draws, whose vertex.count is the index count). LOCAL (Valkyrie,
+    * RP4-72): a GS draw is charged what its rasterization draw shades
+    * (jm_rast_vertices, set by the GS paths for direct and indirect GS
+    * draws), not the API vertices, which can be far fewer. */
+   const bool gs_draw = cmdbuf->state.gfx.gs.shader != NULL;
+   if ((gs_draw ? draw->jm_rast_vertices != 0
+                : !draw->info.indirect.buffer_dev_addr) &&
        !rs->rasterizer_discard_enable) {
-      uint64_t est = (uint64_t)draw->info.vertex.count *
-                     draw->info.instance.count *
+      uint64_t est = (gs_draw ? draw->jm_rast_vertices
+                              : (uint64_t)draw->info.vertex.count *
+                                   draw->info.instance.count) *
                      jm_heap_bytes_per_vertex(cmdbuf);
 
       if (batch->jm_heap_est &&
@@ -2856,6 +2961,17 @@ prepare_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
          batch = panvk_per_arch(cmd_open_batch)(cmdbuf);
       }
       batch->jm_heap_est += est;
+   }
+
+   /* LOCAL (Valkyrie, RP4-72): the same for the poly heap, which is reset
+    * once per batch (cmd_init_poly_heap()). */
+   if (draw->jm_poly_est) {
+      if (batch->jm_poly_est &&
+          batch->jm_poly_est + draw->jm_poly_est > jm_poly_budget(cmdbuf)) {
+         panvk_per_arch(cmd_close_batch)(cmdbuf);
+         batch = panvk_per_arch(cmd_open_batch)(cmdbuf);
+      }
+      batch->jm_poly_est += draw->jm_poly_est;
    }
 
    /* LOCAL (Valkyrie, valkyrie-60): record the draw in the batch it lands
@@ -3728,6 +3844,10 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
       jm_draw_gs_indirect(cmdbuf, draw);
       return;
    }
+
+   /* LOCAL (Valkyrie, RP4-72) */
+   if (gs && !jm_gs_direct_fits(cmdbuf, &draw->info))
+      return;
 #else
    if (!panvk_priv_mem_check_alloc(vs->rsd))
       return;
@@ -3759,6 +3879,11 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
       result = jm_prepare_poly(cmdbuf, &draw->info);
       if (result != VK_SUCCESS)
          return;
+
+      /* LOCAL (Valkyrie, RP4-72): charged by prepare_draw(). */
+      draw->jm_rast_vertices = jm_draw_heap_vertices(
+         cmdbuf, draw->info.prim, draw->info.vertex.count,
+         draw->info.instance.count);
    }
 #endif
 
@@ -3901,6 +4026,7 @@ jm_draw_indirect(struct panvk_cmd_buffer *cmdbuf,
          cmdbuf->cur_batch->no_frag_dep = false;
       first_dep = 0;
    }
+   draw->jm_batch = cmdbuf->cur_batch;
 
    const uint32_t attribs_mask =
       cmdbuf->state.gfx.vi.attribs_changing_on_base_instance;
@@ -4056,6 +4182,44 @@ jm_draw_indirect(struct panvk_cmd_buffer *cmdbuf,
  *   SW VS (grid patched) -> GS main (grid patched) -> rasterization draw
  *   (jm_draw_indirect() on gp->draw).
  */
+/* LOCAL (Valkyrie, RP4-72): poly heap bytes a GS draw through
+ * jm_draw_gs_indirect() allocates on the GPU, for the per-batch budget
+ * (jm_poly_budget()). Direct draws with primitive restart: an upper bound
+ * (restarts only shrink the unrolled draw), as the GPU code sizes them:
+ * unrolled index buffer (panlib_unroll_restart), SW VS outputs of every
+ * unrolled index, GS count buffer and GS index buffer
+ * (poly_gs_setup_indirect_inner()). Indirect draws: unknown on the CPU, so a
+ * fixed charge, which caps the number of indirect GS draws per batch. */
+#define JM_GS_INDIRECT_POLY_EST (1024 * 1024)
+
+static uint64_t
+jm_gs_poly_est(const struct panvk_cmd_buffer *cmdbuf,
+               const struct panvk_draw_info *api)
+{
+   if (api->indirect.buffer_dev_addr)
+      return JM_GS_INDIRECT_POLY_EST;
+
+   const struct panvk_shader *gs = cmdbuf->state.gfx.gs.shader;
+   const struct poly_gs_info *gsi = &gs->gs_info;
+   const struct panvk_shader_variant *vs =
+      panvk_sw_vs_variant(cmdbuf->state.gfx.vs.shader);
+   const struct poly_geometry_params *gp = &cmdbuf->state.gfx.poly.gp;
+   const enum mesa_prim dprim = u_decomposed_prim(api->prim);
+   const uint64_t prims =
+      u_decomposed_prims_for_vertices(api->prim, api->vertex.count);
+   const uint64_t verts = prims * mesa_vertices_per_prim(dprim);
+   const uint64_t inst = api->instance.count;
+   uint64_t est = verts * api->index.index_size + 16;
+
+   est += verts * inst * util_bitcount64(vs->info.outputs_written) * 16 + 16;
+   if (gsi->prefix_sum)
+      est += prims * inst * gp->count_buffer_stride + 16;
+   if (gsi->shape == POLY_GS_SHAPE_DYNAMIC_INDEXED)
+      est += (uint64_t)gsi->max_indices * prims * inst * 4 + 16;
+
+   return est;
+}
+
 static void
 jm_draw_gs_indirect(struct panvk_cmd_buffer *cmdbuf,
                     struct panvk_draw_data *draw)
@@ -4136,6 +4300,14 @@ jm_draw_gs_indirect(struct panvk_cmd_buffer *cmdbuf,
    result = jm_prepare_poly(cmdbuf, &draw->info);
    if (result != VK_SUCCESS)
       return;
+
+   /* LOCAL (Valkyrie, RP4-72) */
+   draw->jm_poly_est = jm_gs_poly_est(cmdbuf, &in_info);
+   draw->jm_rast_vertices =
+      in_info.indirect.buffer_dev_addr
+         ? jm_gs_indirect_rast_vertices(cmdbuf)
+         : jm_draw_heap_vertices(cmdbuf, in_info.prim, in_info.vertex.count,
+                                 in_info.instance.count);
 
    result = prepare_draw(cmdbuf, draw);
    if (result != VK_SUCCESS)
@@ -4328,6 +4500,17 @@ jm_draw_gs_indirect(struct panvk_cmd_buffer *cmdbuf,
 
    gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
    jm_draw_indirect(cmdbuf, &rast_draw, dep);
+
+   /* LOCAL (Valkyrie, RP4-72): if prepare_draw() of the rasterization draw
+    * opened a new batch (job-index limit), that draw reads what the GS jobs
+    * of the previous batch allocated: the new batch must not reset the poly
+    * heap under it, so it continues the previous batch's allocations. */
+   struct panvk_batch *rast_batch = rast_draw.jm_batch;
+   if (rast_batch && rast_batch != batch && !rast_batch->jm_poly_heap_ready) {
+      rast_batch->jm_poly_heap_ready = true;
+      rast_batch->jm_poly_heap_job = 0;
+      rast_batch->jm_poly_est = batch->jm_poly_est;
+   }
 }
 #endif
 
@@ -4701,12 +4884,20 @@ panvk_per_arch(CmdDraw)(VkCommandBuffer commandBuffer, uint32_t vertexCount,
 #if PAN_ARCH == 9
    /* LOCAL (Valkyrie V5): cut draws larger than a tiler heap, see
     * jm_heap_budget(). */
+   /* LOCAL (Valkyrie, RP4-72): with a GS, the rasterization draw's
+    * vertices count (jm_draw_heap_vertices()); vertex ranges are then sized
+    * in API vertices, max_indices rasterization vertices each at most. */
    uint64_t max_vertices = jm_heap_max_vertices(cmdbuf);
+   const enum mesa_prim api_prim = panvk_get_client_prim(cmdbuf);
+   const struct panvk_shader *api_gs = cmdbuf->state.gfx.gs.shader;
    uint32_t step, overlap;
-   if ((uint64_t)vertexCount * instanceCount > max_vertices) {
+   if (jm_draw_heap_vertices(cmdbuf, api_prim, vertexCount, instanceCount) >
+       max_vertices) {
       bool inst_ok = jm_draw_instance_split_ok(cmdbuf);
-      if (inst_ok && vertexCount <= max_vertices) {
-         uint32_t inst_step = max_vertices / vertexCount;
+      const uint64_t per_inst =
+         jm_draw_heap_vertices(cmdbuf, api_prim, vertexCount, 1);
+      if (inst_ok && per_inst && per_inst <= max_vertices) {
+         uint32_t inst_step = max_vertices / per_inst;
          for (uint32_t i = 0; i < instanceCount; i += inst_step)
             panvk_per_arch(CmdDraw)(commandBuffer, vertexCount,
                                     MIN2(inst_step, instanceCount - i),
@@ -4717,7 +4908,10 @@ panvk_per_arch(CmdDraw)(VkCommandBuffer commandBuffer, uint32_t vertexCount,
        * made the point-list attrib_divisor cases of draw.renderpass.instanced
        * fail (tested with a forced 64 KiB budget). */
       uint32_t per = 1;
-      if (inst_ok && jm_draw_vertex_split(cmdbuf, false, max_vertices, &step,
+      const uint64_t max_range =
+         api_gs ? max_vertices / MAX2(api_gs->gs_info.max_indices, 1)
+                : max_vertices;
+      if (inst_ok && jm_draw_vertex_split(cmdbuf, false, max_range, &step,
                                           &overlap)) {
          for (uint32_t i = 0; i < instanceCount; i += per) {
             for (uint32_t v = 0; v + overlap < vertexCount; v += step)
@@ -4850,12 +5044,18 @@ panvk_per_arch(CmdDrawIndexed)(VkCommandBuffer commandBuffer,
 #if PAN_ARCH == 9
    /* LOCAL (Valkyrie V5): cut draws larger than a tiler heap, see
     * jm_heap_budget(). */
+   /* LOCAL (Valkyrie, RP4-72): GS draws as in CmdDraw. */
    uint64_t max_vertices = jm_heap_max_vertices(cmdbuf);
+   const enum mesa_prim api_prim = panvk_get_client_prim(cmdbuf);
+   const struct panvk_shader *api_gs = cmdbuf->state.gfx.gs.shader;
    uint32_t step, overlap;
-   if ((uint64_t)indexCount * instanceCount > max_vertices) {
+   if (jm_draw_heap_vertices(cmdbuf, api_prim, indexCount, instanceCount) >
+       max_vertices) {
       bool inst_ok = jm_draw_instance_split_ok(cmdbuf);
-      if (inst_ok && indexCount <= max_vertices) {
-         uint32_t inst_step = max_vertices / indexCount;
+      const uint64_t per_inst =
+         jm_draw_heap_vertices(cmdbuf, api_prim, indexCount, 1);
+      if (inst_ok && per_inst && per_inst <= max_vertices) {
+         uint32_t inst_step = max_vertices / per_inst;
          for (uint32_t i = 0; i < instanceCount; i += inst_step)
             panvk_per_arch(CmdDrawIndexed)(
                commandBuffer, indexCount, MIN2(inst_step, instanceCount - i),
@@ -4864,7 +5064,10 @@ panvk_per_arch(CmdDrawIndexed)(VkCommandBuffer commandBuffer,
       }
       /* Not with divisor attributes, see CmdDraw. */
       uint32_t per = 1;
-      if (inst_ok && jm_draw_vertex_split(cmdbuf, true, max_vertices, &step,
+      const uint64_t max_range =
+         api_gs ? max_vertices / MAX2(api_gs->gs_info.max_indices, 1)
+                : max_vertices;
+      if (inst_ok && jm_draw_vertex_split(cmdbuf, true, max_range, &step,
                                           &overlap)) {
          for (uint32_t i = 0; i < instanceCount; i += per) {
             for (uint32_t v = 0; v + overlap < indexCount; v += step)

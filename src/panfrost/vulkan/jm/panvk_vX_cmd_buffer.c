@@ -519,6 +519,31 @@ panvk_per_arch(cmd_init_poly_heap)(struct panvk_cmd_buffer *cmdbuf,
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    struct panvk_batch *batch = cmdbuf->cur_batch;
 
+#if PAN_ARCH == 9
+   /* LOCAL (Valkyrie, RP4-72): reset the heap bottom in every batch that
+    * allocates from it, not once per command buffer: nothing frees heap
+    * memory, so a command buffer with many GS draws (indirect, multi-draw,
+    * primitive restart) ran past the end of the heap (GPU abort in
+    * poly_heap_alloc_offs(), VS/GS jobs left NOT_STARTED, device lost).
+    *
+    * What a batch allocates is only read by its own vertex/tiler chain (the
+    * SW VS, GS and rasterization IDVS jobs; fragment jobs never read it),
+    * and the vertex/tiler chains of the batches of a command buffer that
+    * uses the heap run in order (uses_poly_heap keeps them out of vtc_indep,
+    * see panvk_queue_submit_batch()), so a new batch can start from 0.
+    *
+    * Every heap user of the batch depends on the reset job, not only the
+    * first one. cmdbuf->state.uses_poly_heap stays set for the rest of the
+    * command buffer (it is the "no vtc_indep" flag at submit time). */
+   if (cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY) {
+      *job_id = 0;
+      return VK_SUCCESS;
+   }
+   if (batch->jm_poly_heap_ready) {
+      *job_id = batch->jm_poly_heap_job;
+      return VK_SUCCESS;
+   }
+#else
    /* The first time poly_heap is used in a primary command buffer, we need to
     * reset the heap bottom position. */
    if (cmdbuf->state.uses_poly_heap ||
@@ -526,6 +551,7 @@ panvk_per_arch(cmd_init_poly_heap)(struct panvk_cmd_buffer *cmdbuf,
       *job_id = 0;
       return VK_SUCCESS;
    }
+#endif
 
    struct pan_ptr job =
       pan_pool_alloc_desc(&cmdbuf->desc_pool.base, WRITE_VALUE_JOB);
@@ -544,6 +570,10 @@ panvk_per_arch(cmd_init_poly_heap)(struct panvk_cmd_buffer *cmdbuf,
                      0, 0, &job, false);
    util_dynarray_append(&batch->jobs, job.cpu);
 
+#if PAN_ARCH == 9
+   batch->jm_poly_heap_ready = true;
+   batch->jm_poly_heap_job = *job_id;
+#endif
    cmdbuf->state.uses_poly_heap = true;
 
    return VK_SUCCESS;

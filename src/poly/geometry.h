@@ -137,6 +137,32 @@ poly_heap_alloc_offs(global struct poly_heap *heap, uint size_B, uint align_B)
    return offs;
 }
 
+/* LOCAL (Valkyrie, RP4-72): allocate size_B (64-bit, so a wrapped 32-bit
+ * product cannot pass for a small one) or fail without touching anything
+ * else, instead of the abort above (which leaves the jobs after it
+ * unpatched and loses the device). A request that cannot fit, or a heap
+ * already past its end, adds nothing to bottom, so failed requests cannot
+ * wrap it back into range; only requests racing with the one that crossed
+ * the end overshoot, each by at most the heap size. */
+static inline bool
+poly_heap_try_alloc_offs(global struct poly_heap *heap, uint64_t size_B,
+                         uint align_B, uint *offs)
+{
+   const uint64_t need = size_B + align_B;
+
+   if (need > heap->size ||
+       *(volatile global uint *)&heap->bottom >= heap->size)
+      return false;
+
+   uint start = atomic_fetch_add((volatile atomic_uint *)(&heap->bottom),
+                                 (uint)need);
+   if ((uint64_t)start + need > heap->size)
+      return false;
+
+   *offs = align(start, align_B);
+   return true;
+}
+
 static inline global void *
 poly_heap_alloc(global struct poly_heap *heap, uint size_B, uint align_B)
 {
@@ -618,6 +644,45 @@ poly_gs_setup_indirect_inner(uint64_t index_buffer, uint vertex_count,
                              int is_prefix_summing, uint max_indices,
                              enum poly_gs_shape shape)
 {
+   /* LOCAL (Valkyrie, RP4-72): size the count, vertex and index buffers
+    * without 32-bit wrap-around and allocate them together with poly_heap_try_alloc_offs(): a
+    * draw that does not fit the heap (or the 32-bit draw counts) is dropped
+    * (no SW VS / GS work, empty rasterization draw) rather than aborting or
+    * writing past a wrapped size. Each count is checked against the heap
+    * size by a division before the product is taken, so no product wraps. */
+   const uint hsize = heap->size;
+   const uint prims = u_decomposed_prims_for_vertices(prim, vertex_count);
+   const uint per_vtx = util_bitcount64(vs_outputs) * 16;
+   const uint stride = is_prefix_summing ? p->count_buffer_stride : 0;
+   const uint ib_per = shape == POLY_GS_SHAPE_DYNAMIC_INDEXED ? 4 : 0;
+   bool counts_ok = (int)vertex_count >= 0;
+   uint vc_ic = 0, in_prims = 0;
+   if (counts_ok && instance_count) {
+      counts_ok = vertex_count <= hsize / instance_count &&
+                  prims <= hsize / instance_count;
+      vc_ic = vertex_count * instance_count;
+      in_prims = prims * instance_count;
+   }
+   counts_ok = counts_ok && (!per_vtx || vc_ic <= hsize / per_vtx) &&
+               (!stride || in_prims <= hsize / stride) &&
+               (!max_indices || in_prims <= hsize / max_indices);
+   const uint rast = in_prims * max_indices;
+   counts_ok = counts_ok && (!ib_per || rast <= hsize / ib_per);
+
+   const uint cb_size = in_prims * stride;
+   const uint vb_size = vc_ic * per_vtx;
+   const uint ib_size = rast * ib_per;
+   const uint64_t vb_offs = ((uint64_t)cb_size + 15) & ~(uint64_t)15;
+   const uint64_t ib_offs = vb_offs + (((uint64_t)vb_size + 15) & ~(uint64_t)15);
+   uint base = 0;
+   const bool fits =
+      counts_ok &&
+      poly_heap_try_alloc_offs(heap, ib_offs + ib_size, 16, &base);
+   if (!fits) {
+      vertex_count = 0;
+      instance_count = 0;
+   }
+
    poly_vertex_params_set_draw(vp, vertex_count, instance_count);
    poly_geometry_params_set_draw(p, prim, shape, max_indices,
                                  vertex_count, instance_count);
@@ -637,21 +702,18 @@ poly_gs_setup_indirect_inner(uint64_t index_buffer, uint vertex_count,
    }
 
    /* We need to allocate VS and GS count buffers, do so now */
-   uint vertex_buffer_size =
-      poly_tcs_in_size(vertex_count * instance_count, vs_outputs);
-
    if (is_prefix_summing) {
-      p->count_buffer = poly_heap_alloc(
-         heap, p->input_primitives * p->count_buffer_stride, 16);
+      p->count_buffer =
+         fits && cb_size ? (global uint *)(heap->base + base) : NULL;
    }
 
-   vp->output_buffer = (uintptr_t)poly_heap_alloc(heap, vertex_buffer_size, 16);
+   vp->output_buffer =
+      fits && vb_size ? (uintptr_t)(heap->base + base + vb_offs) : 0;
 
    vp->outputs = vs_outputs;
 
    if (shape == POLY_GS_SHAPE_DYNAMIC_INDEXED) {
-      const uint32_t index_offset =
-         poly_heap_alloc_offs(heap, p->draw.index_count * 4, 16);
+      const uint32_t index_offset = fits ? base + (uint)ib_offs : 0;
       p->draw.first_index = index_offset / 4;
       p->output_index_buffer = (global uint *)(heap->base + index_offset);
    }

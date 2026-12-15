@@ -50,6 +50,10 @@ struct poly_gs_info {
    /* API GS instance count (layout(invocations)), for pipeline statistics
     * (LOCAL Valkyrie, RP4-71) */
    uint8_t invocations;
+
+   /* The GS reads gl_PrimitiveIDIn (LOCAL Valkyrie, RP4-72: set by panvk
+    * before lowering; a draw is then not cut into vertex ranges) */
+   bool reads_primitive_id;
 };
 
 bool poly_nir_lower_gs(struct nir_shader *gs, struct nir_shader **gs_count,

@@ -2122,9 +2122,23 @@ panvk_compile_shader(struct panvk_device *dev,
       nir_assign_io_var_locations(main, nir_var_shader_out);
       panvk_lower_nir_io(main);
 
+      /* LOCAL (Valkyrie, RP4-72): before the lowering replaces it. */
+      bool reads_primitive_id = false;
+      nir_foreach_function_impl(impl, main) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type == nir_instr_type_intrinsic &&
+                   nir_instr_as_intrinsic(instr)->intrinsic ==
+                      nir_intrinsic_load_primitive_id)
+                  reads_primitive_id = true;
+            }
+         }
+      }
+
       nir_shader *count = NULL, *rast = NULL, *pre = NULL;
       NIR_PASS(_, main, poly_nir_lower_gs, &count, &rast, &pre,
                &shader->gs_info);
+      shader->gs_info.reads_primitive_id = reads_primitive_id;
 
       assert(!pre || pre->info.stage == MESA_SHADER_COMPUTE);
       panvk_nir_make_compute_shader(count);

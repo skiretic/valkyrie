@@ -142,15 +142,27 @@ poly_setup_unroll_for_draw(global struct poly_heap *heap,
     * is the unrolled size when the input has no restarts.
     */
    uint max_prims = u_decomposed_prims_for_vertices(mode, in_draw[0]);
-   uint max_verts = max_prims * mesa_vertices_per_prim(mode);
-   uint alloc_size = max_verts * out_index_size_B;
+   uint64_t max_verts = (uint64_t)max_prims * mesa_vertices_per_prim(mode);
+   uint64_t alloc_size = max_verts * out_index_size_B;
 
    /* Allocate unrolled index buffer.
     *
     * TODO: For multidraw, should be atomic. But multidraw+unroll isn't
     * currently wired up in any driver.
+    *
+    * LOCAL (Valkyrie, RP4-72): in 64 bits, and a draw that does not fit the
+    * heap becomes an empty draw (NULL return) instead of a GPU abort.
     */
-   uint old_heap_bottom_B = poly_heap_alloc_offs(heap, alloc_size, 16);
+   uint old_heap_bottom_B;
+   if ((int)in_draw[0] < 0 ||
+       !poly_heap_try_alloc_offs(heap, alloc_size, 16, &old_heap_bottom_B)) {
+      out_draw[0] = 0;
+      out_draw[1] = 0;
+      out_draw[2] = 0;
+      out_draw[3] = 0;
+      out_draw[4] = 0;
+      return NULL;
+   }
 
    /* Setup most of the descriptor. Count will be determined after unroll. */
    uint vertex_offset_idx = in_index_size_B > 0 ? 3 : 2;
@@ -195,6 +207,11 @@ poly_unroll_geometry(global uint32_t *out_draw,
    } else {
       out_ptr = sub_group_broadcast(out_ptr, 0);
    }
+
+   /* LOCAL (Valkyrie, RP4-72): no room in the heap, empty draw written by
+    * poly_setup_unroll_for_draw(). */
+   if (!out_ptr)
+      return;
 
    uintptr_t in_ptr = (uintptr_t)(poly_index_buffer(
       index_buffer, index_buffer_range_el, in_draw[2], in_index_size_B,

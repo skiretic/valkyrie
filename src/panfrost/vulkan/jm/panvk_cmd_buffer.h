@@ -85,6 +85,16 @@ struct panvk_batch {
     * or writes the transform feedback offsets (counter copies, pre-GS
     * programs, byte-count draws), 0 = none: the next one depends on it. */
    unsigned jm_xfb_last_job;
+
+   /* LOCAL (Valkyrie, RP4-72): the poly heap (GS/restart allocations) is
+    * reset once per batch on v9, see cmd_init_poly_heap(). jm_poly_heap_ready
+    * = this batch already has its reset job (index jm_poly_heap_job, which
+    * every heap user of the batch depends on), or continues the allocations
+    * of the previous batch (job 0). jm_poly_est = CPU estimate of the heap
+    * bytes the batch's GS draws allocate. */
+   bool jm_poly_heap_ready;
+   unsigned jm_poly_heap_job;
+   uint64_t jm_poly_est;
 };
 
 enum panvk_cmd_event_op_type {
