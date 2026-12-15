@@ -3339,11 +3339,10 @@ jm_merge_try(struct panvk_cmd_buffer *cmdbuf, const VkRenderingInfo *info)
    return true;
 }
 
-static const struct vk_image *
-jm_merge_att_image(const struct panvk_image_view *iview)
-{
-   return iview ? iview->vk.image : NULL;
-}
+struct jm_merge_att_mem {
+   const struct vk_image *image;
+   uint64_t lo, hi;
+};
 
 /* Can this draw read an attachment that an earlier pass of the merged batch
  * wrote? Only reads through texture descriptors of the bound sets can be
@@ -3382,15 +3381,23 @@ jm_merge_draw_hazard(struct panvk_cmd_buffer *cmdbuf, uint32_t written)
    if (desc_state->active_model != PANVK_DESCRIPTOR_MODEL_SETS)
       return true;
 
-   const struct vk_image *imgs[MAX_RTS + 2];
+   /* Written attachments: the image, and the address range of its bytes,
+    * so a sampled image that aliases the attachment's memory (another
+    * vk_image) counts too. */
+   struct jm_merge_att_mem atts[MAX_RTS + 2];
    unsigned n = 0;
    u_foreach_bit(b, written) {
-      const struct vk_image *img =
-         b < MAX_RTS ? jm_merge_att_image(render->color_attachments.iviews[b])
-         : b == MAX_RTS ? jm_merge_att_image(render->z_attachment.iview)
-                        : jm_merge_att_image(render->s_attachment.iview);
-      if (img)
-         imgs[n++] = img;
+      const struct panvk_image_view *iview =
+         b < MAX_RTS ? render->color_attachments.iviews[b]
+         : b == MAX_RTS ? render->z_attachment.iview
+                        : render->s_attachment.iview;
+      if (!iview)
+         continue;
+      atts[n].image = iview->vk.image;
+      panvk_image_bound_range(
+         container_of(iview->vk.image, struct panvk_image, vk), &atts[n].lo,
+         &atts[n].hi);
+      n++;
    }
 
    if (!n)
@@ -3430,7 +3437,8 @@ jm_merge_draw_hazard(struct panvk_cmd_buffer *cmdbuf, uint32_t written)
             break;
          }
          for (unsigned i = 0; i < n; i++) {
-            if (e->image == imgs[i])
+            if (e->image == atts[i].image ||
+                (e->img_lo < atts[i].hi && atts[i].lo < e->img_hi))
                hazard = true;
          }
       }
