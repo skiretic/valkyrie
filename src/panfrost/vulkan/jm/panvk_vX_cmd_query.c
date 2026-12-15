@@ -429,8 +429,16 @@ panvk_per_arch(CmdEndQueryIndexedEXT)(VkCommandBuffer commandBuffer,
       break;
    }
    case VK_QUERY_TYPE_PIPELINE_STATISTICS: {
-      if (cmd->state.jm_stats.oq_snap)
+      if (cmd->state.jm_stats.oq_snap) {
          jm_stats_oq_overlap_end(cmd);
+
+         /* The availability below must not reach memory before the delta
+          * the kernel adds to the report: write it from the next batch,
+          * after this one's end flush (as for PGQ above). */
+         batch->host_reads = true;
+         panvk_per_arch(cmd_close_batch)(cmd);
+         batch = panvk_per_arch(cmd_open_batch)(cmd);
+      }
       if (cmd->state.jm_stats.fs_oq) {
          cmd->state.gfx.occlusion_query.ptr = 0;
          cmd->state.gfx.occlusion_query.mode = MALI_OCCLUSION_MODE_DISABLED;
