@@ -109,6 +109,12 @@ meta_compute_start(struct panvk_cmd_buffer *cmdbuf,
    save_ctx->push_constants = cmdbuf->state.push_constants;
    save_ctx->cs.shader = cmdbuf->state.compute.shader;
    save_ctx->cs.desc = cmdbuf->state.compute.cs.desc;
+#if PAN_ARCH < 10
+   /* LOCAL (Valkyrie, RP4-71): internal copies, clears, blits and resolves
+    * do not count in an active pipeline statistics query. */
+   save_ctx->jm_stats_addr = cmdbuf->state.jm_stats.addr;
+   cmdbuf->state.jm_stats.addr = 0;
+#endif
 #if PAN_ARCH >= 10
    save_ctx->cond_render_enabled = cmdbuf->state.cond_render.enabled;
    save_ctx->cond_render_inherited = cmdbuf->state.cond_render.inherited;
@@ -155,6 +161,9 @@ meta_compute_end(struct panvk_cmd_buffer *cmdbuf,
 
    cmdbuf->state.compute.shader = save_ctx->cs.shader;
    cmdbuf->state.compute.cs.desc = save_ctx->cs.desc;
+#if PAN_ARCH < 10
+   cmdbuf->state.jm_stats.addr = save_ctx->jm_stats_addr;
+#endif
 #if PAN_ARCH >= 10
    cmdbuf->state.cond_render.enabled = save_ctx->cond_render_enabled;
    cmdbuf->state.cond_render.inherited = save_ctx->cond_render_inherited;
@@ -205,6 +214,12 @@ meta_gfx_start(struct panvk_cmd_buffer *cmdbuf,
    cmdbuf->state.gfx.occlusion_query.ptr = 0;
    cmdbuf->state.gfx.occlusion_query.mode = MALI_OCCLUSION_MODE_DISABLED;
    gfx_state_set_dirty(cmdbuf, OQ);
+#if PAN_ARCH < 10
+   /* LOCAL (Valkyrie, RP4-71): internal copies, clears, blits and resolves
+    * do not count in an active pipeline statistics query. */
+   save_ctx->jm_stats_addr = cmdbuf->state.jm_stats.addr;
+   cmdbuf->state.jm_stats.addr = 0;
+#endif
 
    cmdbuf->state.gfx.vk_meta = true;
 #if PAN_ARCH >= 10
@@ -290,6 +305,10 @@ meta_gfx_end(struct panvk_cmd_buffer *cmdbuf,
    cmdbuf->state.gfx.dynamic.vi = save_ctx->dyn_state.vi;
    cmdbuf->state.gfx.dynamic.sl = save_ctx->dyn_state.sl;
    cmdbuf->state.gfx.occlusion_query = save_ctx->occlusion_query;
+#if PAN_ARCH < 10
+   cmdbuf->state.jm_stats.addr = save_ctx->jm_stats_addr;
+#endif
+
    memcpy(cmdbuf->vk.dynamic_graphics_state.dirty,
           cmdbuf->vk.dynamic_graphics_state.set,
           sizeof(cmdbuf->vk.dynamic_graphics_state.set));

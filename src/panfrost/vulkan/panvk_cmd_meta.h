@@ -33,6 +33,8 @@ struct panvk_cmd_meta_compute_save_ctx {
    struct panvk_push_constant_state push_constants;
    bool cond_render_enabled;
    bool cond_render_inherited;
+   /* LOCAL (Valkyrie): JM pipeline statistics query, off during meta. */
+   uint64_t jm_stats_addr;
 };
 
 struct panvk_cmd_meta_graphics_save_ctx {
@@ -82,6 +84,8 @@ struct panvk_cmd_meta_graphics_save_ctx {
    struct panvk_occlusion_query_state occlusion_query;
    bool cond_render_enabled;
    bool cond_render_inherited;
+   /* LOCAL (Valkyrie): JM pipeline statistics query, off during meta. */
+   uint64_t jm_stats_addr;
 };
 
 void panvk_per_arch(cmd_meta_resolve_attachments)(
