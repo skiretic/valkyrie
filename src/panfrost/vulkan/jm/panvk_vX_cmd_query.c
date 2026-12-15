@@ -146,6 +146,25 @@ jm_stats_oq_overlap_end(struct panvk_cmd_buffer *cmd)
 }
 #endif
 
+#if PAN_ARCH == 9
+/* LOCAL (Valkyrie, RP4-71): end the batch holding a kernel that adds to a
+ * query report and open the one that writes its availability: the end flush
+ * of the first makes the sum visible, and the second must wait for it.
+ * cmd_open_batch() leaves no_frag_dep set (the frag dep at the top of End
+ * went to the batch just closed), so the new batch could be vtc_indep (its
+ * chain then waits only for an older fragment job) once a later draw gives
+ * it a fragment job: clear it. */
+static struct panvk_batch *
+jm_query_flush_batch(struct panvk_cmd_buffer *cmd, struct panvk_batch *batch)
+{
+   batch->host_reads = true;
+   panvk_per_arch(cmd_close_batch)(cmd);
+   batch = panvk_per_arch(cmd_open_batch)(cmd);
+   batch->no_frag_dep = false;
+   return batch;
+}
+#endif
+
 static void
 panvk_emit_clear_queries(struct panvk_cmd_buffer *cmd,
                          struct panvk_query_pool *pool, bool availaible,
@@ -418,11 +437,8 @@ panvk_per_arch(CmdEndQueryIndexedEXT)(VkCommandBuffer commandBuffer,
             &precomp_ctx, panlib_1d_with_jm_deps(1, batch->jm_xfb_last_job, 0),
             PANLIB_BARRIER_NONE, args);
 
-         /* The availability below must not reach memory before the sum:
-          * write it from the next batch, after this one's end flush. */
-         batch->host_reads = true;
-         panvk_per_arch(cmd_close_batch)(cmd);
-         batch = panvk_per_arch(cmd_open_batch)(cmd);
+         /* The availability below must not reach memory before the sum. */
+         batch = jm_query_flush_batch(cmd, batch);
       }
       if (index == 0)
          cmd->state.gfx.xfb.pgq_direct = 0;
@@ -433,11 +449,8 @@ panvk_per_arch(CmdEndQueryIndexedEXT)(VkCommandBuffer commandBuffer,
          jm_stats_oq_overlap_end(cmd);
 
          /* The availability below must not reach memory before the delta
-          * the kernel adds to the report: write it from the next batch,
-          * after this one's end flush (as for PGQ above). */
-         batch->host_reads = true;
-         panvk_per_arch(cmd_close_batch)(cmd);
-         batch = panvk_per_arch(cmd_open_batch)(cmd);
+          * the kernel adds to the report. */
+         batch = jm_query_flush_batch(cmd, batch);
       }
       if (cmd->state.jm_stats.fs_oq) {
          cmd->state.gfx.occlusion_query.ptr = 0;
