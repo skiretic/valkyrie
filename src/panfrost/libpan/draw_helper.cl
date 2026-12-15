@@ -426,7 +426,7 @@ panlib_jm_xfb_byte_count(global VkDrawIndirectCommand *out,
  * panlib_update_prims_generated_query_restart does on v10+.
  */
 KERNEL(1)
-panlib_jm_pgq_draws(global uint32_t *counter, constant uint32_t *cmd,
+panlib_jm_pgq_draws(global uint64_t *counter, constant uint32_t *cmd,
                     uint32_t cmd_stride, uint32_t max_draw_count,
                     global uint32_t *draw_count_buffer, uint64_t index_buffer,
                     uint32_t index_buffer_size_el, uint32_t index_size,
@@ -436,7 +436,7 @@ panlib_jm_pgq_draws(global uint32_t *counter, constant uint32_t *cmd,
       min(*draw_count_buffer, max_draw_count) : max_draw_count;
    uint32_t restart_index =
       index_size >= 4 ? 0xffffffffu : (1u << (index_size * 8)) - 1;
-   uint32_t total = 0;
+   uint64_t total = 0;
 
    for (uint32_t d = 0; d < draw_count; d++) {
       constant uint32_t *c =
@@ -474,14 +474,14 @@ panlib_jm_pgq_draws(global uint32_t *counter, constant uint32_t *cmd,
          prims = u_decomposed_prims_for_vertices(prim, count);
       }
 
-      total += prims * instances;
+      total += (uint64_t)prims * instances;
    }
 
    *counter += total * view_count;
 }
 
 KERNEL(1)
-panlib_jm_pgq_add(global uint32_t *counter, uint32_t value)
+panlib_jm_pgq_add(global uint64_t *counter, uint64_t value)
 {
    *counter += value;
 }
@@ -489,14 +489,14 @@ panlib_jm_pgq_add(global uint32_t *counter, uint32_t value)
 /* Streams counted by both an XFB stream query and a primitives generated
  * query: the pre-GS program counted into tmp[i], add it to both. */
 KERNEL(1)
-panlib_jm_pgq_accum(global uint32_t *tmp, global uint32_t *xfbq0,
-                    global uint32_t *xfbq1, global uint32_t *xfbq2,
-                    global uint32_t *xfbq3, global uint32_t *pgq0,
-                    global uint32_t *pgq1, global uint32_t *pgq2,
-                    global uint32_t *pgq3)
+panlib_jm_pgq_accum(global uint64_t *tmp, global uint64_t *xfbq0,
+                    global uint64_t *xfbq1, global uint64_t *xfbq2,
+                    global uint64_t *xfbq3, global uint64_t *pgq0,
+                    global uint64_t *pgq1, global uint64_t *pgq2,
+                    global uint64_t *pgq3)
 {
-   global uint32_t *x[4] = {xfbq0, xfbq1, xfbq2, xfbq3};
-   global uint32_t *g[4] = {pgq0, pgq1, pgq2, pgq3};
+   global uint64_t *x[4] = {xfbq0, xfbq1, xfbq2, xfbq3};
+   global uint64_t *g[4] = {pgq0, pgq1, pgq2, pgq3};
 
    for (uint32_t i = 0; i < 4; i++) {
       if (x[i] && g[i]) {

@@ -2283,10 +2283,10 @@ jm_xfb_fill_gp(struct panvk_cmd_buffer *cmdbuf,
    cmdbuf->state.gfx.xfb.pgq_tmp = 0;
    for (unsigned i = 0; i < 4; i++) {
       if (gfx->xfb.query[i] && gfx->xfb.pgq[i]) {
-         struct pan_ptr t = panvk_cmd_alloc_dev_mem(cmdbuf, desc, 16, 16);
+         struct pan_ptr t = panvk_cmd_alloc_dev_mem(cmdbuf, desc, 32, 16);
          if (!t.gpu)
             return VK_ERROR_OUT_OF_DEVICE_MEMORY;
-         memset(t.cpu, 0, 16);
+         memset(t.cpu, 0, 32);
          cmdbuf->state.gfx.xfb.pgq_tmp = t.gpu;
          break;
       }
@@ -2297,7 +2297,7 @@ jm_xfb_fill_gp(struct panvk_cmd_buffer *cmdbuf,
       const uint64_t pgq = gfx->xfb.pgq[i];
       gp->xfb_prims_generated_counter[i] = q ? q : scratch + 32;
       gp->prims_generated_counter[i] =
-         q && pgq ? gfx->xfb.pgq_tmp + i * 4 :
+         q && pgq ? gfx->xfb.pgq_tmp + i * sizeof(uint64_t) :
          q        ? q + 8 :
          pgq      ? pgq : scratch + 32;
       gp->xfb_overflow[i] = scratch + 32;
