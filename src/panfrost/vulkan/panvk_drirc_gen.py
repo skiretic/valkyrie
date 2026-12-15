@@ -38,7 +38,8 @@ def declare_options():
           c_name="force_enable_shader_atomics"),
         B("panvk_enable_gs_xfb", False,
           "Advertise experimental support for geometryShader and "
-          "transformFeedback features",
+          "transformFeedback features (v10+ only: v9 always has GS, "
+          "v6/v7 have none)",
           c_name="enable_gs_xfb"),
     ]
 
