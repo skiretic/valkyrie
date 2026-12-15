@@ -4952,6 +4952,11 @@ jm_xfb_counters(VkCommandBuffer commandBuffer, uint32_t firstCounterBuffer,
       return;
 
    struct panvk_batch *batch = jm_xfb_batch(cmdbuf);
+   /* The offsets and counter buffers are updated in order across batches:
+    * no vtc_indep (as the pre-GS program, see jm_launch_gs_pre()), or a
+    * batch holding End and later non-XFB draws could store the offsets
+    * before the previous batch's last pre-GS program has bumped them. */
+   batch->no_frag_dep = false;
    struct panvk_precomp_ctx precomp_ctx = panvk_per_arch(precomp_cs)(cmdbuf);
    const struct panlib_precomp_grid grid =
       panlib_1d_with_jm_deps(1, batch->jm_xfb_last_job, 0);
@@ -5036,6 +5041,9 @@ panvk_per_arch(CmdDrawIndirectByteCountEXT)(
    }
 
    struct panvk_batch *batch = jm_xfb_batch(cmdbuf);
+   /* Reads a counter that an End of an earlier batch may store: no
+    * vtc_indep (see jm_xfb_counters()). */
+   batch->no_frag_dep = false;
    struct panvk_precomp_ctx precomp_ctx = panvk_per_arch(precomp_cs)(cmdbuf);
    const struct panlib_jm_xfb_byte_count_args args = {
       .out = cmd.gpu,
