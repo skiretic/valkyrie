@@ -599,7 +599,8 @@ panvk_queue_transfer_sync(struct panvk_gpu_queue *queue, uint32_t syncobj)
 }
 
 static void
-panvk_add_wait_event_syncobjs(struct panvk_batch *batch, uint32_t *in_fences,
+panvk_add_wait_event_syncobjs(struct panvk_device *dev,
+                              struct panvk_batch *batch, uint32_t *in_fences,
                               unsigned *nr_in_fences)
 {
    util_dynarray_foreach(&batch->event_ops, struct panvk_cmd_event_op, op) {
@@ -610,9 +611,22 @@ panvk_add_wait_event_syncobjs(struct panvk_batch *batch, uint32_t *in_fences,
       case PANVK_EVENT_OP_RESET:
          /* Nothing to do yet */
          break;
-      case PANVK_EVENT_OP_WAIT:
-         in_fences[(*nr_in_fences)++] = op->event->syncobj;
+      case PANVK_EVENT_OP_WAIT: {
+         /* LOCAL (Valkyrie): PANFROST_SUBMIT fails (EINVAL, device lost)
+          * on a syncobj without a fence. panvk_per_arch(QueueSubmit2) holds
+          * a submit until the host sets an event nothing else sets, so
+          * here the event was set: a vkCmdResetEvent of the same submit
+          * (run when its batch was submitted) dropped the fence of a
+          * vkSetEvent the host did while the submit was held. The event
+          * counts as set then; with valid usage nothing else gets here. */
+         int fd = -1;
+         if (!pan_kmod_sync_export_file(dev->kmod.dev, op->event->syncobj,
+                                        &fd)) {
+            close(fd);
+            in_fences[(*nr_in_fences)++] = op->event->syncobj;
+         }
          break;
+      }
       default:
          UNREACHABLE("bad panvk_cmd_event_op type\n");
       }
@@ -835,7 +849,7 @@ panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue, struct vk_queue_subm
          memcpy(in_fences, semaphores, nr_semaphores * sizeof(*in_fences));
          nr_in_fences += nr_semaphores;
 
-         panvk_add_wait_event_syncobjs(batch, in_fences, &nr_in_fences);
+         panvk_add_wait_event_syncobjs(dev, batch, in_fences, &nr_in_fences);
 
          VkResult result =
             panvk_queue_submit_batch(queue, cmdbuf, batch, submit_bos,
