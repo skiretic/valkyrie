@@ -342,6 +342,8 @@ view_map_update(struct panvk_device *dev, struct panvk_image_view *view,
          view->map_entry.mem_lo = 0;
          view->map_entry.mem_hi = UINT64_MAX;
       }
+      panvk_image_bound_range(image, &view->map_entry.img_lo,
+                              &view->map_entry.img_hi);
    }
 
    simple_mtx_lock(&dev->view_map.lock);

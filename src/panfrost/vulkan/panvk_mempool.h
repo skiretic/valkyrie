@@ -26,6 +26,10 @@ panvk_bo_pool_init(struct panvk_bo_pool *bo_pool)
 
 void panvk_bo_pool_cleanup(struct panvk_bo_pool *bo_pool);
 
+/* LOCAL (Valkyrie, RP4-72): free the oldest free BOs until the free list
+ * holds at most max_bytes. */
+void panvk_bo_pool_trim(struct panvk_bo_pool *bo_pool, uint64_t max_bytes);
+
 struct panvk_pool_properties {
    /* BO flags to use in the pool */
    unsigned create_flags;

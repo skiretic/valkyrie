@@ -160,6 +160,11 @@ struct panvk_cmd_buffer {
          bool sig_valid;
          /* cur_batch holds more than one pass. */
          bool merged;
+         /* The current pass was merged: its provoking vertex mode (one per
+          * batch on v9) still is the one an earlier pass committed to. The
+          * first application draw clears it, splitting the batch if it
+          * wants the other mode (see jm_merge_pv_split()). */
+         bool pv_carried;
          /* Attachments written by draws of cur_batch: bits 0-7 colour
           * targets, 8 depth, 9 stencil. prev = by earlier passes of the
           * batch, cur = by the current pass. */

@@ -2803,6 +2803,7 @@ jm_gs_per_view(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw,
 
 #if PAN_ARCH == 9
 static void jm_merge_record_draw(struct panvk_cmd_buffer *cmdbuf);
+static void jm_merge_pv_split(struct panvk_cmd_buffer *cmdbuf);
 #endif
 
 static VkResult
@@ -2819,6 +2820,12 @@ prepare_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
    VkResult result;
    const struct panvk_shader_variant *fs =
       panvk_shader_only_variant(get_fs(cmdbuf));
+
+#if PAN_ARCH == 9
+   /* Before the splits below, so they and the recording see the new batch. */
+   jm_merge_pv_split(cmdbuf);
+   batch = cmdbuf->cur_batch;
+#endif
 
    /* There are only 16 bits in the descriptor for the job ID. Each job has a
     * pilot shader dealing with descriptor copies, and we need one
@@ -3273,8 +3280,18 @@ jm_merge_sig(const struct panvk_cmd_buffer *cmdbuf,
          return false;
    }
 
-   return jm_merge_att_sig(info->pDepthAttachment, &sig->att[MAX_RTS]) &&
-          jm_merge_att_sig(info->pStencilAttachment, &sig->att[MAX_RTS + 1]);
+   if (!jm_merge_att_sig(info->pDepthAttachment, &sig->att[MAX_RTS]) ||
+       !jm_merge_att_sig(info->pStencilAttachment, &sig->att[MAX_RTS + 1]))
+      return false;
+
+   /* A pass without attachments takes its sample count from its first draw
+    * (rasterizationSamples, see prepare_draw()); two such passes may use
+    * different counts, so they never merge. */
+   for (uint32_t i = 0; i < ARRAY_SIZE(sig->att); i++) {
+      if (sig->att[i].view != VK_NULL_HANDLE)
+         return true;
+   }
+   return false;
 }
 
 /* CmdBeginRendering: continue the batch the previous pass left open if this
@@ -3313,6 +3330,7 @@ jm_merge_try(struct panvk_cmd_buffer *cmdbuf, const VkRenderingInfo *info)
    m->copy_window = false;
    m->copy_done = false;
    m->merged = true;
+   m->pv_carried = true;
    m->written_prev |= m->written_cur;
    m->written_cur = 0;
    m->sig = sig;
@@ -3321,11 +3339,10 @@ jm_merge_try(struct panvk_cmd_buffer *cmdbuf, const VkRenderingInfo *info)
    return true;
 }
 
-static const struct vk_image *
-jm_merge_att_image(const struct panvk_image_view *iview)
-{
-   return iview ? iview->vk.image : NULL;
-}
+struct jm_merge_att_mem {
+   const struct vk_image *image;
+   uint64_t lo, hi;
+};
 
 /* Can this draw read an attachment that an earlier pass of the merged batch
  * wrote? Only reads through texture descriptors of the bound sets can be
@@ -3364,15 +3381,23 @@ jm_merge_draw_hazard(struct panvk_cmd_buffer *cmdbuf, uint32_t written)
    if (desc_state->active_model != PANVK_DESCRIPTOR_MODEL_SETS)
       return true;
 
-   const struct vk_image *imgs[MAX_RTS + 2];
+   /* Written attachments: the image, and the address range of its bytes,
+    * so a sampled image that aliases the attachment's memory (another
+    * vk_image) counts too. */
+   struct jm_merge_att_mem atts[MAX_RTS + 2];
    unsigned n = 0;
    u_foreach_bit(b, written) {
-      const struct vk_image *img =
-         b < MAX_RTS ? jm_merge_att_image(render->color_attachments.iviews[b])
-         : b == MAX_RTS ? jm_merge_att_image(render->z_attachment.iview)
-                        : jm_merge_att_image(render->s_attachment.iview);
-      if (img)
-         imgs[n++] = img;
+      const struct panvk_image_view *iview =
+         b < MAX_RTS ? render->color_attachments.iviews[b]
+         : b == MAX_RTS ? render->z_attachment.iview
+                        : render->s_attachment.iview;
+      if (!iview)
+         continue;
+      atts[n].image = iview->vk.image;
+      panvk_image_bound_range(
+         container_of(iview->vk.image, struct panvk_image, vk), &atts[n].lo,
+         &atts[n].hi);
+      n++;
    }
 
    if (!n)
@@ -3412,7 +3437,8 @@ jm_merge_draw_hazard(struct panvk_cmd_buffer *cmdbuf, uint32_t written)
             break;
          }
          for (unsigned i = 0; i < n; i++) {
-            if (e->image == imgs[i])
+            if (e->image == atts[i].image ||
+                (e->img_lo < atts[i].hi && atts[i].lo < e->img_hi))
                hazard = true;
          }
       }
@@ -3566,6 +3592,74 @@ jm_merge_record_draw(struct panvk_cmd_buffer *cmdbuf)
       w |= JM_MERGE_S_BIT;
 
    m->written_cur |= w;
+}
+
+/* A pass that may start a merged batch: its loadOp CLEAR attachments are
+ * written by the batch's fragment job like the draws' outputs, so a later
+ * pass of the batch that samples one must split the batch too (pass 1 only
+ * clears and stores the depth, pass 2 loads it in GENERAL layout and samples
+ * it). Merged passes always LOAD, so only the first pass of a batch clears.
+ * Writing the same attachment again needs no split: only reads count in
+ * jm_merge_draw_hazard(). */
+static void
+jm_merge_record_clears(struct panvk_cmd_buffer *cmdbuf,
+                       const VkRenderingInfo *info)
+{
+   struct panvk_cmd_buffer_jm_merge_state *m = &cmdbuf->state.jm_merge;
+   uint32_t w = 0;
+
+   for (uint32_t i = 0; i < info->colorAttachmentCount; i++) {
+      const VkRenderingAttachmentInfo *att = &info->pColorAttachments[i];
+      if (att->imageView != VK_NULL_HANDLE &&
+          att->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR)
+         w |= BITFIELD_BIT(i);
+   }
+   if (info->pDepthAttachment &&
+       info->pDepthAttachment->imageView != VK_NULL_HANDLE &&
+       info->pDepthAttachment->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR)
+      w |= JM_MERGE_Z_BIT;
+   if (info->pStencilAttachment &&
+       info->pStencilAttachment->imageView != VK_NULL_HANDLE &&
+       info->pStencilAttachment->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR)
+      w |= JM_MERGE_S_BIT;
+
+   m->written_cur |= w;
+}
+
+/* prepare_draw(), first application draw of a merged pass: v9 keeps the
+ * provoking vertex mode in the batch's tiler context and FBD, and a merged
+ * pass skipped cmd_init_render_state(), so the mode is still the one an
+ * earlier pass of the batch committed to. Render pass instances may use
+ * different modes (pass 1 FIRST, pass 2 LAST): close the batch with the old
+ * mode and continue the pass in a new one. vk_meta draws take any mode;
+ * a mode chosen only provisionally (meta draws so far) is re-emitted by
+ * set_provoking_vertex_mode() instead. */
+static void
+jm_merge_pv_split(struct panvk_cmd_buffer *cmdbuf)
+{
+   struct panvk_cmd_buffer_jm_merge_state *m = &cmdbuf->state.jm_merge;
+   struct panvk_rendering_state *render = &cmdbuf->state.gfx.render;
+
+   if (!m->pv_carried || cmdbuf->state.gfx.vk_meta || !cmdbuf->cur_batch)
+      return;
+
+   m->pv_carried = false;
+
+   enum u_tristate want = u_tristate_make(
+      cmdbuf->vk.dynamic_graphics_state.rs.provoking_vertex ==
+      VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT);
+   if (render->provoking_vertex_provisional ||
+       render->first_provoking_vertex == U_TRISTATE_UNSET ||
+       render->first_provoking_vertex == want)
+      return;
+
+   panvk_per_arch(cmd_close_batch)(cmdbuf);
+   panvk_per_arch(cmd_open_batch)(cmdbuf);
+   /* As a hazard split: the rest of the pass runs after the closed batch's
+    * fragment job. */
+   cmdbuf->cur_batch->no_frag_dep = false;
+   render->first_provoking_vertex = U_TRISTATE_UNSET;
+   VALK_STAT_ADD(rp_merge_splits, 1);
 }
 
 /* Called before every draw: split the merged batch if the draw may read
@@ -5205,11 +5299,17 @@ panvk_per_arch(CmdBeginRendering)(VkCommandBuffer commandBuffer,
       cmdbuf->state.jm_merge.sig_valid =
          !resuming &&
          jm_merge_sig(cmdbuf, pRenderingInfo, &cmdbuf->state.jm_merge.sig);
+      cmdbuf->state.jm_merge.pv_carried = false;
 #endif
    }
 
    if (!cmdbuf->cur_batch)
       panvk_per_arch(cmd_open_batch)(cmdbuf);
+
+#if PAN_ARCH == 9
+   if (!resuming && cmdbuf->state.jm_merge.sig_valid)
+      jm_merge_record_clears(cmdbuf, pRenderingInfo);
+#endif
 
    state->render.in_render_pass = true;
 }

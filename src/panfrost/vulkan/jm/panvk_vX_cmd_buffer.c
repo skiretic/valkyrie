@@ -1246,6 +1246,27 @@ panvk_per_arch(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
    }
 }
 
+/* LOCAL (Valkyrie, RP4-72): the command pool keeps the big BOs of its
+ * command buffers' TLS pools (compute shared memory, WLS, of every batch
+ * that uses it, and thread storage when the per-device shared TLS is not
+ * used) on a free list for reuse, and upstream frees that list only when
+ * the pool is destroyed or reset with RELEASE_RESOURCES. Any BO big enough
+ * serves a request, so a small request can take a big BO and the next big
+ * one makes another: the list grows without bound in apps that record many
+ * compute batches (the MK8 thread storage growth, RP4-78, for WLS). Keep at
+ * most this many bytes of them when a command buffer gives its BOs back. */
+#define PANVK_TLS_BIG_BO_POOL_MAX_BYTES (64ull * 1024 * 1024)
+
+static void
+jm_trim_tls_big_bos(struct panvk_cmd_buffer *cmdbuf)
+{
+   struct panvk_cmd_pool *pool =
+      container_of(cmdbuf->vk.pool, struct panvk_cmd_pool, vk);
+
+   panvk_bo_pool_trim(&pool->tls_big_bo_pool,
+                      PANVK_TLS_BIG_BO_POOL_MAX_BYTES);
+}
+
 static void
 panvk_reset_cmdbuf(struct vk_command_buffer *vk_cmdbuf,
                    VkCommandBufferResetFlags flags)
@@ -1267,6 +1288,7 @@ panvk_reset_cmdbuf(struct vk_command_buffer *vk_cmdbuf,
 
    panvk_pool_reset(&cmdbuf->desc_pool);
    panvk_pool_reset(&cmdbuf->tls_pool);
+   jm_trim_tls_big_bos(cmdbuf);
    cmdbuf->shared_tls_mask = 0;
    panvk_pool_reset(&cmdbuf->varying_pool);
    panvk_cmd_buffer_obj_list_reset(cmdbuf, push_sets);
@@ -1297,6 +1319,7 @@ panvk_destroy_cmdbuf(struct vk_command_buffer *vk_cmdbuf)
 
    panvk_pool_cleanup(&cmdbuf->desc_pool);
    panvk_pool_cleanup(&cmdbuf->tls_pool);
+   jm_trim_tls_big_bos(cmdbuf);
    panvk_pool_cleanup(&cmdbuf->varying_pool);
    panvk_cmd_buffer_obj_list_cleanup(cmdbuf, push_sets);
    vk_command_buffer_finish(&cmdbuf->vk);
