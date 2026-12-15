@@ -2803,6 +2803,7 @@ jm_gs_per_view(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw,
 
 #if PAN_ARCH == 9
 static void jm_merge_record_draw(struct panvk_cmd_buffer *cmdbuf);
+static void jm_merge_pv_split(struct panvk_cmd_buffer *cmdbuf);
 #endif
 
 static VkResult
@@ -2819,6 +2820,12 @@ prepare_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
    VkResult result;
    const struct panvk_shader_variant *fs =
       panvk_shader_only_variant(get_fs(cmdbuf));
+
+#if PAN_ARCH == 9
+   /* Before the splits below, so they and the recording see the new batch. */
+   jm_merge_pv_split(cmdbuf);
+   batch = cmdbuf->cur_batch;
+#endif
 
    /* There are only 16 bits in the descriptor for the job ID. Each job has a
     * pilot shader dealing with descriptor copies, and we need one
@@ -3323,6 +3330,7 @@ jm_merge_try(struct panvk_cmd_buffer *cmdbuf, const VkRenderingInfo *info)
    m->copy_window = false;
    m->copy_done = false;
    m->merged = true;
+   m->pv_carried = true;
    m->written_prev |= m->written_cur;
    m->written_cur = 0;
    m->sig = sig;
@@ -3608,6 +3616,42 @@ jm_merge_record_clears(struct panvk_cmd_buffer *cmdbuf,
       w |= JM_MERGE_S_BIT;
 
    m->written_cur |= w;
+}
+
+/* prepare_draw(), first application draw of a merged pass: v9 keeps the
+ * provoking vertex mode in the batch's tiler context and FBD, and a merged
+ * pass skipped cmd_init_render_state(), so the mode is still the one an
+ * earlier pass of the batch committed to. Render pass instances may use
+ * different modes (pass 1 FIRST, pass 2 LAST): close the batch with the old
+ * mode and continue the pass in a new one. vk_meta draws take any mode;
+ * a mode chosen only provisionally (meta draws so far) is re-emitted by
+ * set_provoking_vertex_mode() instead. */
+static void
+jm_merge_pv_split(struct panvk_cmd_buffer *cmdbuf)
+{
+   struct panvk_cmd_buffer_jm_merge_state *m = &cmdbuf->state.jm_merge;
+   struct panvk_rendering_state *render = &cmdbuf->state.gfx.render;
+
+   if (!m->pv_carried || cmdbuf->state.gfx.vk_meta || !cmdbuf->cur_batch)
+      return;
+
+   m->pv_carried = false;
+
+   enum u_tristate want = u_tristate_make(
+      cmdbuf->vk.dynamic_graphics_state.rs.provoking_vertex ==
+      VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT);
+   if (render->provoking_vertex_provisional ||
+       render->first_provoking_vertex == U_TRISTATE_UNSET ||
+       render->first_provoking_vertex == want)
+      return;
+
+   panvk_per_arch(cmd_close_batch)(cmdbuf);
+   panvk_per_arch(cmd_open_batch)(cmdbuf);
+   /* As a hazard split: the rest of the pass runs after the closed batch's
+    * fragment job. */
+   cmdbuf->cur_batch->no_frag_dep = false;
+   render->first_provoking_vertex = U_TRISTATE_UNSET;
+   VALK_STAT_ADD(rp_merge_splits, 1);
 }
 
 /* Called before every draw: split the merged batch if the draw may read
@@ -5247,6 +5291,7 @@ panvk_per_arch(CmdBeginRendering)(VkCommandBuffer commandBuffer,
       cmdbuf->state.jm_merge.sig_valid =
          !resuming &&
          jm_merge_sig(cmdbuf, pRenderingInfo, &cmdbuf->state.jm_merge.sig);
+      cmdbuf->state.jm_merge.pv_carried = false;
 #endif
    }
 
