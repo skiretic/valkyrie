@@ -2349,6 +2349,48 @@ jm_xfb_fill_gp(struct panvk_cmd_buffer *cmdbuf,
  */
 #define JM_GS_VS_OUT_PAD_VERTICES 64
 
+/* LOCAL (Valkyrie, RP4-72): the largest buffer a direct GS draw allocates
+ * (SW VS outputs, GS index buffer). */
+#define JM_GS_DIRECT_MAX_B (1ull << 30)
+
+/* LOCAL (Valkyrie, RP4-72): whether a direct GS draw (no primitive restart)
+ * of vertex_count x instance_count fits jm_prepare_poly()'s buffers and
+ * libpoly's 32-bit rasterization counts. Sizes in 64 bits: with
+ * maxGeometryShaderInvocations 127 max_indices can reach ~48K, and the
+ * 32-bit products wrapped to small allocations the GS then wrote past. A draw
+ * that does not fit is skipped (with a warning, once). */
+static bool
+jm_gs_direct_fits(const struct panvk_cmd_buffer *cmdbuf,
+                  const struct panvk_draw_info *draw)
+{
+   const struct panvk_shader *gs = cmdbuf->state.gfx.gs.shader;
+   const struct poly_gs_info *gsi = &gs->gs_info;
+   const struct panvk_shader_variant *vs =
+      panvk_sw_vs_variant(cmdbuf->state.gfx.vs.shader);
+   const uint64_t inst = draw->instance.count;
+   const uint64_t prims =
+      u_decomposed_prims_for_vertices(draw->prim, draw->vertex.count);
+   const uint64_t vb =
+      ((uint64_t)draw->vertex.count * inst + JM_GS_VS_OUT_PAD_VERTICES) *
+      util_bitcount64(vs->info.outputs_written) * 16;
+   const uint64_t rast = (uint64_t)gsi->max_indices * prims * inst;
+   const uint64_t ib = rast * MAX2(poly_gs_index_size(gsi->shape), 1);
+
+   if (draw->vertex.count <= INT32_MAX && prims * inst <= UINT32_MAX &&
+       rast <= UINT32_MAX && vb <= JM_GS_DIRECT_MAX_B &&
+       ib <= JM_GS_DIRECT_MAX_B)
+      return true;
+
+   static bool warned;
+   if (!warned) {
+      warned = true;
+      mesa_logw("panvk: skipping a geometry shader draw too large for the "
+                "GS buffers (%u vertices, %u instances, %u max indices)",
+                draw->vertex.count, draw->instance.count, gsi->max_indices);
+   }
+   return false;
+}
+
 static VkResult
 jm_prepare_poly(struct panvk_cmd_buffer *cmdbuf,
                 const struct panvk_draw_info *draw)
@@ -2388,10 +2430,11 @@ jm_prepare_poly(struct panvk_cmd_buffer *cmdbuf,
       poly_vertex_params_set_draw(vp, draw->vertex.count,
                                   draw->instance.count);
 
-      const uint32_t vb_size = poly_tcs_in_size(
-         draw->vertex.count * draw->instance.count +
-            JM_GS_VS_OUT_PAD_VERTICES,
-         vs->info.outputs_written);
+      /* 64 bits: jm_gs_direct_fits() bounds it. */
+      const uint64_t vb_size =
+         ((uint64_t)draw->vertex.count * draw->instance.count +
+          JM_GS_VS_OUT_PAD_VERTICES) *
+         util_bitcount64(vs->info.outputs_written) * 16;
       struct pan_ptr vb = panvk_cmd_alloc_dev_mem(cmdbuf, desc, vb_size, 16);
       if (vb_size && !vb.gpu)
          return VK_ERROR_OUT_OF_DEVICE_MEMORY;
@@ -2422,7 +2465,8 @@ jm_prepare_poly(struct panvk_cmd_buffer *cmdbuf,
    if (gsi->shape == POLY_GS_SHAPE_DYNAMIC_INDEXED && !indirect) {
       struct pan_ptr ib = panvk_cmd_alloc_dev_mem(
          cmdbuf, desc,
-         MAX2(gp->draw.index_count, 1) * poly_gs_index_size(gsi->shape),
+         (uint64_t)MAX2(gp->draw.index_count, 1) *
+            poly_gs_index_size(gsi->shape),
          poly_gs_index_size(gsi->shape));
       if (!ib.gpu)
          return VK_ERROR_OUT_OF_DEVICE_MEMORY;
@@ -3664,6 +3708,10 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
       jm_draw_gs_indirect(cmdbuf, draw);
       return;
    }
+
+   /* LOCAL (Valkyrie, RP4-72) */
+   if (gs && !jm_gs_direct_fits(cmdbuf, &draw->info))
+      return;
 #else
    if (!panvk_priv_mem_check_alloc(vs->rsd))
       return;
