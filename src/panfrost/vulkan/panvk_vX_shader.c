@@ -829,27 +829,6 @@ panvk_preprocess_nir(struct vk_physical_device *vk_pdev,
    NIR_PASS(_, nir, lower_layer_writes);
 #endif
 
-#if PAN_ARCH == 9
-   /* LOCAL (Valkyrie, RP4-90): PANVK_DEBUG=dxvk advertises
-    * shaderCullDistance without hardware behind it: cull distances are
-    * ignored (the primitive is kept). Turning the output into a temporary
-    * lets DCE remove the writes. Clip distances stay outputs and are applied
-    * by a fragment-shader discard (panvk_compile_shader()). */
-   if (PANVK_DEBUG(DXVK) && nir->info.stage != MESA_SHADER_FRAGMENT) {
-      bool cull = false;
-      nir_foreach_shader_out_variable(var, nir) {
-         if (var->data.location == VARYING_SLOT_CULL_DIST0) {
-            var->data.mode = nir_var_shader_temp;
-            cull = true;
-         }
-      }
-      if (cull) {
-         nir_fixup_deref_modes(nir);
-         nir->info.cull_distance_array_size = 0;
-      }
-   }
-#endif
-
    NIR_PASS(_, nir, nir_lower_io_vars_to_temporaries,
             nir_shader_get_entrypoint(nir), nir_var_shader_out);
 
@@ -1951,6 +1930,88 @@ panvk_nir_remap_outputs_to_layout(nir_shader *nir,
                                      (void *)layout);
 }
 
+#if PAN_ARCH == 9
+/* LOCAL (Valkyrie, RP4-90): shaderCullDistance (PANVK_DEBUG=dxvk) without
+ * culling hardware, after Asahi's agx_nir_lower_cull_distance.c. The VS
+ * writes, per cull distance, the indicator (distance < 0 ? 1.0 : 0.0) in the
+ * CULL_DIST slots (padded to whole vec4s with 0.0). A primitive is culled
+ * iff some indicator is 1 at all of its vertices, i.e. iff that interpolated
+ * indicator is 1 with zero screen-space derivatives: the fragment shader
+ * demotes exactly those fragments. Varyings the VS does not write read as
+ * 0 (constant-zero descriptors), so nothing is culled for them. */
+static bool
+lower_cull_dist_store(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_store_output)
+      return false;
+
+   nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+   if (sem.location != VARYING_SLOT_CULL_DIST0 &&
+       sem.location != VARYING_SLOT_CULL_DIST1)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *v = intr->src[0].ssa;
+   nir_def *ind = nir_b2fN(b, nir_flt_imm(b, v, 0.0), v->bit_size);
+   nir_src_rewrite(&intr->src[0], ind);
+   return true;
+}
+
+static void
+panvk_lower_cull_dist_vs(nir_shader *nir)
+{
+   const unsigned n = nir->info.cull_distance_array_size;
+   if (!n)
+      return;
+
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_cull_dist_store,
+            nir_metadata_control_flow, NULL);
+
+   /* Pad the last slot to a full vec4 (the FS reads whole vec4s). */
+   nir_builder b =
+      nir_builder_at(nir_before_impl(nir_shader_get_entrypoint(nir)));
+   for (unsigned c = n; c < align(n, 4); c++) {
+      nir_store_output(&b, nir_imm_float(&b, 0.0), nir_imm_int(&b, 0),
+                       .component = c % 4, .src_type = nir_type_float32,
+                       .io_semantics.location =
+                          VARYING_SLOT_CULL_DIST0 + c / 4,
+                       .io_semantics.num_slots = 1);
+   }
+}
+
+static void
+panvk_lower_cull_dist_fs(nir_shader *nir, unsigned slot_mask)
+{
+   nir_builder b =
+      nir_builder_at(nir_before_impl(nir_shader_get_entrypoint(nir)));
+   nir_def *bary = nir_load_barycentric_pixel(&b, 32,
+                                              .interp_mode = INTERP_MODE_NONE);
+   nir_def *culled = nir_imm_false(&b);
+
+   for (unsigned s = 0; s < 2; s++) {
+      if (!(slot_mask & BITFIELD_BIT(s)))
+         continue;
+
+      nir_def *v = nir_load_interpolated_input(
+         &b, 4, 32, bary, nir_imm_int(&b, 0), .base = nir->num_inputs++,
+         .dest_type = nir_type_float32,
+         .io_semantics.location = VARYING_SLOT_CULL_DIST0 + s,
+         .io_semantics.num_slots = 1);
+      nir_def *all_neg = nir_iand(
+         &b, nir_feq_imm(&b, v, 1.0),
+         nir_iand(&b, nir_feq_imm(&b, nir_ddx(&b, v), 0.0),
+                  nir_feq_imm(&b, nir_ddy(&b, v), 0.0)));
+      for (unsigned c = 0; c < 4; c++)
+         culled = nir_ior(&b, culled, nir_channel(&b, all_neg, c));
+      nir->info.inputs_read |= BITFIELD64_BIT(VARYING_SLOT_CULL_DIST0 + s);
+   }
+
+   nir_demote_if(&b, culled);
+   nir->info.fs.uses_discard = true;
+   nir->info.fs.needs_coarse_quad_helper_invocations = true;
+}
+#endif
+
 static VkResult
 panvk_compile_shader(struct panvk_device *dev,
                      struct vk_shader_compile_info *info,
@@ -2080,6 +2141,13 @@ panvk_compile_shader(struct panvk_device *dev,
          nir_assign_io_var_locations(nir, nir_var_shader_out);
 
          panvk_lower_nir_io(nir);
+
+#if PAN_ARCH == 9
+         /* LOCAL (Valkyrie, RP4-90): cull distances, see
+          * panvk_lower_cull_dist_vs(). */
+         if (PANVK_DEBUG(DXVK) && dev->vk.enabled_features.shaderCullDistance)
+            panvk_lower_cull_dist_vs(nir);
+#endif
 
          /* TODO: mediump IO with SW VS and libpoly */
          if (v == PANVK_VS_VARIANT_HW)
@@ -2340,6 +2408,18 @@ panvk_compile_shader(struct panvk_device *dev,
          }
          if (clip_mask)
             NIR_PASS(_, nir, nir_lower_clip_fs, clip_mask, false, true);
+      }
+      if (PANVK_DEBUG(DXVK) && dev->vk.enabled_features.shaderCullDistance) {
+         unsigned cull_slots = 0x3;
+         if (vs_varying_layout) {
+            cull_slots =
+               (pan_varying_layout_find_slot(vs_varying_layout,
+                                             VARYING_SLOT_CULL_DIST0) ? 1 : 0) |
+               (pan_varying_layout_find_slot(vs_varying_layout,
+                                             VARYING_SLOT_CULL_DIST1) ? 2 : 0);
+         }
+         if (cull_slots)
+            panvk_lower_cull_dist_fs(nir, cull_slots);
       }
 #endif
 

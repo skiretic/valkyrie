@@ -385,7 +385,7 @@ panvk_per_arch(get_physical_device_features)(
       .shaderStorageBufferArrayDynamicIndexing = true,
       .shaderStorageImageArrayDynamicIndexing = true,
       .shaderClipDistance = panvk_dxvk_compat(), /* RP4-90: FS discard */
-      .shaderCullDistance = panvk_dxvk_compat(), /* RP4-90: ignored */
+      .shaderCullDistance = panvk_dxvk_compat(), /* RP4-90: FS test */
       .shaderFloat64 = false,
       .shaderInt64 = true,
       .shaderInt16 = true,

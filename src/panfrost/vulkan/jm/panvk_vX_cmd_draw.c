@@ -429,7 +429,11 @@ emit_varying_descs(const struct panvk_cmd_buffer *cmdbuf,
       pan_pack(&descs[i], ATTRIBUTE, cfg) {
          cfg.attribute_type = MALI_ATTRIBUTE_TYPE_VERTEX_PACKET;
          cfg.offset_enable = false;
-         cfg.format = GENX(pan_format_from_pipe_format)(format)->hw;
+         /* LOCAL (Valkyrie, RP4-90): an FS input the VS does not write
+          * reads as 0 (the clip/cull distance discards rely on it). */
+         cfg.format = vs_slot
+            ? GENX(pan_format_from_pipe_format)(format)->hw
+            : (MALI_CONSTANT << 12) | MALI_RGB_COMPONENT_ORDER_0000;
          cfg.table = 61;
          cfg.frequency = MALI_ATTRIBUTE_FREQUENCY_VERTEX;
          cfg.offset = 1024 + offset;
