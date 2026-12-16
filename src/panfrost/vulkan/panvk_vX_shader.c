@@ -1979,6 +1979,37 @@ panvk_lower_cull_dist_vs(nir_shader *nir)
    }
 }
 
+/* The FS reads gl_ClipDistance/gl_CullDistance as compact arrays: after
+ * nir_lower_io a read of element >= 4 is a two-slot load with a constant
+ * offset, which pan_nir_lower_fs_inputs() does not take (num_slots == 1).
+ * Fold the offset into the slot. */
+static bool
+split_compact_fs_input(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_input &&
+       intr->intrinsic != nir_intrinsic_load_interpolated_input)
+      return false;
+
+   nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+   if (sem.num_slots == 1 ||
+       (sem.location != VARYING_SLOT_CLIP_DIST0 &&
+        sem.location != VARYING_SLOT_CULL_DIST0))
+      return false;
+
+   nir_src *off = nir_get_io_offset_src(intr);
+   if (!nir_src_is_const(*off))
+      return false;
+
+   const unsigned o = nir_src_as_uint(*off);
+   sem.location += o;
+   sem.num_slots = 1;
+   nir_intrinsic_set_io_semantics(intr, sem);
+   nir_intrinsic_set_base(intr, nir_intrinsic_base(intr) + o);
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_src_rewrite(off, nir_imm_int(b, 0));
+   return true;
+}
+
 static void
 panvk_lower_cull_dist_fs(nir_shader *nir, unsigned slot_mask)
 {
@@ -2396,6 +2427,10 @@ panvk_compile_shader(struct panvk_device *dev,
        * components it writes (LD_VAR_BUF needs the slot); without it, read
        * all eight through the link-time attribute descriptors, which give
        * 0 for clip distances the VS does not write (no discard). */
+      if (PANVK_DEBUG(DXVK))
+         NIR_PASS(_, nir, nir_shader_intrinsics_pass, split_compact_fs_input,
+                  nir_metadata_control_flow, NULL);
+
       if (PANVK_DEBUG(DXVK) && dev->vk.enabled_features.shaderClipDistance) {
          unsigned clip_mask = 0xff;
          if (vs_varying_layout) {
