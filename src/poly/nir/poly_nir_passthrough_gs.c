@@ -71,7 +71,7 @@ poly_nir_passthrough_gs(nir_builder *b, const void *key_)
     * det(x, y, w) of the clip-space positions is the winding of the
     * projected triangle (homogeneous rasterization, valid without dividing
     * by w); the driver maps cullMode/frontFace/viewport flip to signs. */
-   bool culled_if = false;
+   nir_def *cull = NULL;
    if (poly_mode && key->cull_det) {
       nir_io_semantics psem = {.location = VARYING_SLOT_POS, .num_slots = 1};
       nir_def *p[3];
@@ -94,13 +94,14 @@ poly_nir_passthrough_gs(nir_builder *b, const void *key_)
                   nir_fsub(b, nir_fmul(b, PC(1, 0), PC(2, 1)),
                            nir_fmul(b, PC(2, 0), PC(1, 1)))));
 #undef PC
-      nir_def *cull = nir_imm_false(b);
+      cull = nir_imm_false(b);
       if (key->cull_det & 1)
          cull = nir_ior(b, cull, nir_flt(b, nir_imm_float(b, 0.0), det));
       if (key->cull_det & 2)
          cull = nir_ior(b, cull, nir_flt(b, det, nir_imm_float(b, 0.0)));
-      nir_push_if(b, nir_inot(b, cull));
-      culled_if = true;
+      /* A culled triangle still emits its vertices (no control flow keeps
+       * the GS shape static: no index buffer from the heap), with w = NaN,
+       * which the rasterizer drops (as libpoly does for other streams). */
    }
 
    for (unsigned i = 0; i < s->info.gs.vertices_out; ++i) {
@@ -146,7 +147,11 @@ poly_nir_passthrough_gs(nir_builder *b, const void *key_)
                                                   .dest_type = type);
 
          for (unsigned c = 0; c < comps; ++c) {
-            nir_store_output(b, nir_channel(b, val, c), offset,
+            nir_def *chan = nir_channel(b, val, c);
+            if (cull && loc == VARYING_SLOT_POS && c == 3)
+               chan = nir_bcsel(b, cull, nir_imm_intN_t(b, 0x7fc00000, bit_size),
+                                chan);
+            nir_store_output(b, chan, offset,
                              .io_semantics = sem,
                              .src_type = type,
                              .component = c);
@@ -156,6 +161,4 @@ poly_nir_passthrough_gs(nir_builder *b, const void *key_)
       nir_emit_vertex(b, 0);
    }
 
-   if (culled_if)
-      nir_pop_if(b, NULL);
 }
