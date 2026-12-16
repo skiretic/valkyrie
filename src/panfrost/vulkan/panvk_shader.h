@@ -543,6 +543,8 @@ struct panvk_shader {
    struct {
       struct nir_xfb_info *info;
       uint8_t stride[4];
+      /* LOCAL (Valkyrie, RP4-90): merged clip/cull array sizes. */
+      uint8_t clip_n, cull_n;
       simple_mtx_t lock;
       struct panvk_shader *passthrough[MESA_PRIM_COUNT];
    } xfb;

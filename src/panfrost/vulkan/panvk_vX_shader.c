@@ -2296,6 +2296,8 @@ panvk_compile_shader(struct panvk_device *dev,
          memcpy(shader->xfb.info, info->nir->xfb_info, sz);
          for (unsigned i = 0; i < 4; i++)
             shader->xfb.stride[i] = info->nir->info.xfb_stride[i];
+         shader->xfb.clip_n = info->nir->info.clip_distance_array_size;
+         shader->xfb.cull_n = info->nir->info.cull_distance_array_size;
       }
 
       /* Transform feedback is layered on top of geometry shaders. If there
@@ -2377,7 +2379,8 @@ panvk_compile_shader(struct panvk_device *dev,
 #if PAN_ARCH == 9
          /* LOCAL (Valkyrie, RP4-90): cull distances, see
           * panvk_lower_cull_dist_vs(). */
-         if (PANVK_DEBUG(DXVK))
+         /* The SW VS keeps the merged array: the passthrough GS reads it. */
+         if (v == PANVK_VS_VARIANT_HW && PANVK_DEBUG(DXVK))
             panvk_split_clip_cull_io(nir);
          if (v == PANVK_VS_VARIANT_HW && PANVK_DEBUG(DXVK) &&
              dev->vk.enabled_features.shaderCullDistance)
@@ -2948,6 +2951,10 @@ panvk_per_arch(xfb_passthrough_gs)(struct panvk_device *dev,
        * to the HW layout's types (panvk_nir_remap_outputs_to_layout()). */
       key->output_types[i] = nir_type_uint32;
    }
+   /* LOCAL (Valkyrie, RP4-90): the passthrough GS copies the merged
+    * clip/cull array with these sizes; 0 made it copy 2^32 - 4 components. */
+   key->clip_distance_array_size = vs->xfb.clip_n;
+   key->cull_distance_array_size = vs->xfb.cull_n;
    typed_memcpy(key->xfb_stride, vs->xfb.stride, ARRAY_SIZE(key->xfb_stride));
    memcpy(&key->xfb_info, vs->xfb.info, nir_xfb_info_size(xfb_outputs));
 
@@ -3191,6 +3198,8 @@ panvk_deserialize_shader(struct vk_device *vk_dev, struct blob_reader *blob,
             return vk_error(device, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
          }
          blob_copy_bytes(blob, shader->xfb.stride, sizeof(shader->xfb.stride));
+         shader->xfb.clip_n = blob_read_uint8(blob);
+         shader->xfb.cull_n = blob_read_uint8(blob);
          shader->xfb.info = malloc(nir_xfb_info_size(n));
          if (!shader->xfb.info) {
             panvk_shader_destroy(vk_dev, &shader->vk, pAllocator);
@@ -3323,6 +3332,8 @@ panvk_shader_serialize(struct vk_device *vk_dev,
       blob_write_uint32(blob, n);
       if (n) {
          blob_write_bytes(blob, shader->xfb.stride, sizeof(shader->xfb.stride));
+         blob_write_uint8(blob, shader->xfb.clip_n);
+         blob_write_uint8(blob, shader->xfb.cull_n);
          blob_write_bytes(blob, shader->xfb.info, nir_xfb_info_size(n));
       }
    }
