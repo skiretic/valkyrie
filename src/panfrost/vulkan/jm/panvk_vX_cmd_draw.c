@@ -5047,6 +5047,36 @@ cmd_draw_indexed_cpu_bounds(struct panvk_cmd_buffer *cmdbuf,
 }
 #endif
 
+#if PAN_ARCH == 9
+/* LOCAL (Valkyrie, RP4-90): with nullDescriptor + maintenance6
+ * (PANVK_DEBUG=dxvk) a null index buffer is legal and every index reads as 0.
+ * v9 has no index buffer size to bound the fetch, so point the draw at a
+ * zero-filled transient buffer of the size the draw reads. Indirect draws
+ * have no CPU-known count: they get PANVK_NULL_IB_INDIRECT_BYTES (indices
+ * past that would read past it). Returns false on allocation failure. */
+#define PANVK_NULL_IB_INDIRECT_BYTES (1u << 20)
+
+static bool
+jm_bind_null_ib(struct panvk_cmd_buffer *cmdbuf, uint64_t bytes)
+{
+   if (cmdbuf->state.gfx.ib.buf)
+      return true;
+
+   bytes = MAX2(ALIGN_POT(bytes, 64), 64);
+   if (bytes > UINT32_MAX)
+      return false;
+
+   struct pan_ptr zero = panvk_cmd_alloc_dev_mem(cmdbuf, desc, bytes, 64);
+   if (!zero.gpu)
+      return false;
+
+   memset(zero.cpu, 0, bytes);
+   cmdbuf->state.gfx.ib.dev_addr = zero.gpu;
+   cmdbuf->state.gfx.ib.size = bytes;
+   return true;
+}
+#endif
+
 VKAPI_ATTR void VKAPI_CALL
 panvk_per_arch(CmdDrawIndexed)(VkCommandBuffer commandBuffer,
                                uint32_t indexCount, uint32_t instanceCount,
@@ -5063,12 +5093,9 @@ panvk_per_arch(CmdDrawIndexed)(VkCommandBuffer commandBuffer,
    assert(firstInstance < INT32_MAX);
 
 #if PAN_ARCH == 9
-   /* LOCAL (Valkyrie, RP4-90): with nullDescriptor (PANVK_DEBUG=dxvk) a null
-    * index buffer is legal and reads as index 0. v9 has no index buffer size
-    * to bound the fetch, so the draw is dropped: every primitive would be
-    * degenerate at vertex 0 except points (and side effects such as vertex
-    * stores and statistics are skipped). */
-   if (!cmdbuf->state.gfx.ib.buf)
+   /* LOCAL (Valkyrie, RP4-90): null index buffer, see jm_bind_null_ib(). */
+   if (!jm_bind_null_ib(cmdbuf, ((uint64_t)firstIndex + indexCount) *
+                                   cmdbuf->state.gfx.ib.index_size))
       return;
 
    /* LOCAL (Valkyrie V5): cut draws larger than a tiler heap, see
@@ -5201,7 +5228,16 @@ panvk_per_arch(CmdDrawIndexedIndirect)(VkCommandBuffer commandBuffer,
     * indexCount. For indirect draws we need to add an additional check, under
     * the assumption that if the index buffer is null, the draw must be empty.
     */
-   if (drawCount == 0 || cmdbuf->state.gfx.ib.size == 0)
+   if (drawCount == 0)
+      return;
+#if PAN_ARCH == 9
+   /* LOCAL (Valkyrie, RP4-90): nullDescriptor, see jm_bind_null_ib(). */
+   if (!cmdbuf->state.gfx.ib.buf &&
+       (!PANVK_DEBUG(DXVK) ||
+        !jm_bind_null_ib(cmdbuf, PANVK_NULL_IB_INDIRECT_BYTES)))
+      return;
+#endif
+   if (cmdbuf->state.gfx.ib.size == 0)
       return;
 
    /* v9 loops over the draws in panvk_cmd_draw_indirect() (multiDrawIndirect,
@@ -5468,7 +5504,16 @@ panvk_per_arch(CmdDrawIndexedIndirectCount)(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(panvk_buffer, count_buffer, countBuffer);
 
    /* Null index buffer: the draw must be empty, see CmdDrawIndexedIndirect. */
-   if (maxDrawCount == 0 || cmdbuf->state.gfx.ib.size == 0)
+   if (maxDrawCount == 0)
+      return;
+#if PAN_ARCH == 9
+   /* LOCAL (Valkyrie, RP4-90): nullDescriptor, see jm_bind_null_ib(). */
+   if (!cmdbuf->state.gfx.ib.buf &&
+       (!PANVK_DEBUG(DXVK) ||
+        !jm_bind_null_ib(cmdbuf, PANVK_NULL_IB_INDIRECT_BYTES)))
+      return;
+#endif
+   if (cmdbuf->state.gfx.ib.size == 0)
       return;
 
    struct panvk_draw_data draw = {
