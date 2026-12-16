@@ -820,7 +820,29 @@ panvk_nanscrub_store(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    b->cursor = nir_before_instr(&intr->instr);
    nir_def *exp = nir_iand_imm(b, v, 0x7f800000);
    nir_def *ok = nir_ine_imm(b, exp, 0x7f800000);
-   nir_def *nv = nir_bcsel(b, ok, v, nir_imm_zero(b, v->num_components, 32));
+   /* mark:SHIFT mode: a bright marker colour from 3 bits of the hash byte
+    * instead of 0, so the blur that spreads the value shows which shader made
+    * it (bit0 -> R, bit1 -> G, bit2 -> B, 1e4 when set). */
+   nir_def *repl = nir_imm_zero(b, v->num_components, 32);
+   const uint32_t *mark = data;
+   if (mark) {
+      nir_def *c[4];
+      for (unsigned i = 0; i < 4; i++)
+         c[i] = nir_imm_float(b, i < 3 && (*mark & (1u << i)) ? 1.0e4f : 0.0f);
+      if (v->num_components > 1) {
+         repl = nir_vec(b, c, v->num_components);
+      } else {
+         /* DXVK stores outputs one component at a time through a vector
+          * element deref with a constant index. */
+         unsigned comp = 0;
+         if (deref->deref_type == nir_deref_type_array &&
+             glsl_type_is_vector(nir_deref_instr_parent(deref)->type) &&
+             nir_src_is_const(deref->arr.index))
+            comp = MIN2(nir_src_as_uint(deref->arr.index), 3);
+         repl = c[comp];
+      }
+   }
+   nir_def *nv = nir_bcsel(b, ok, v, repl);
    nir_src_rewrite(&intr->src[1], nv);
    return true;
 }
@@ -854,10 +876,18 @@ static void
 panvk_nanscrub(nir_shader *nir)
 {
    /* Spec: "all", or a comma list of tokens, each LO-HI (first hash byte, hex)
-    * or a hex prefix of the blake3; a leading '!' inverts the match. */
+    * or a hex prefix of the blake3; a leading '!' inverts the match.
+    * "mark:SHIFT": every FS, marker colour from (hash byte 0 >> SHIFT) & 7. */
    const char *spec = getenv("VALK_NANSCRUB");
    if (!spec || nir->info.stage != MESA_SHADER_FRAGMENT || nir->info.internal)
       return;
+   unsigned shift;
+   if (sscanf(spec, "mark:%u", &shift) == 1) {
+      uint32_t mark = (nir->info.source_blake3[0] >> shift) & 7;
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, panvk_nanscrub_store,
+               nir_metadata_control_flow, &mark);
+      return;
+   }
    if (!panvk_nanscrub_match(spec, nir->info.source_blake3))
       return;
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, panvk_nanscrub_store,
