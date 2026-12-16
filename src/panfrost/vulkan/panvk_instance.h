@@ -81,7 +81,10 @@ struct panvk_valk_stats {
    uint64_t submits, batches, vtc_jobs, frag_jobs, bos, reissued,
       reissue_wait_ns, submit_ns, barriers, barrier_rp_splits, dep_now,
       dep_lazy, dep_lazy_resolved, rp_merges, rp_merge_splits, rp_merge_ends,
-      compute_folds, copy_merges, copy_merge_no_window, copy_merge_fs_unknown;
+      compute_folds, copy_merges, copy_merge_no_window, copy_merge_fs_unknown,
+      /* RP4-90 perf: draws (DCDs), late ZS update, late kill, in-pass
+       * barrier ROA on ZS / colour, FS discard, FS clip test skipped */
+      draws, late_update, late_kill, roa_zs, roa_color, fs_discard, noclip;
 };
 
 extern bool panvk_valk_stats_on;

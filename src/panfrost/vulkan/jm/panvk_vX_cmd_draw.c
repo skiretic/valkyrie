@@ -1570,6 +1570,16 @@ panvk_emit_tiler_dcd(struct panvk_cmd_buffer *cmdbuf,
          cfg.flags_0.pixel_kill_operation = earlyzs.kill;
          cfg.flags_0.zs_update_operation = earlyzs.update;
 
+         VALK_STAT_ADD(draws, 1);
+         VALK_STAT_ADD(late_update,
+                       earlyzs.update == MALI_PIXEL_KILL_FORCE_LATE);
+         VALK_STAT_ADD(late_kill, earlyzs.kill == MALI_PIXEL_KILL_FORCE_LATE);
+         VALK_STAT_ADD(roa_zs, (roa & (VK_IMAGE_ASPECT_DEPTH_BIT |
+                                       VK_IMAGE_ASPECT_STENCIL_BIT)) != 0);
+         VALK_STAT_ADD(roa_color, roa_color);
+         VALK_STAT_ADD(fs_discard, fs->info.fs.can_discard && !noclip);
+         VALK_STAT_ADD(noclip, noclip);
+
          cfg.flags_0.allow_forward_pixel_to_kill =
             (noclip ? fs->fs.can_fpk_noclip : fs->info.fs.can_fpk) &&
             !(rt_mask & ~rt_written) &&

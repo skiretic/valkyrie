@@ -114,7 +114,10 @@ panvk_valk_stats_print(void)
               " lazy_resolved=%" PRIu64 " rp_open=%" PRIu64
               " rp_merges=%" PRIu64 " rp_merge_splits=%" PRIu64
               " compute_folds=%" PRIu64 " copy_merges=%" PRIu64
-              " copy_nowin=%" PRIu64 " copy_fsunk=%" PRIu64 "\n",
+              " copy_nowin=%" PRIu64 " copy_fsunk=%" PRIu64
+              " draws=%" PRIu64 " late_upd=%" PRIu64 " late_kill=%" PRIu64
+              " roa_zs=%" PRIu64 " roa_col=%" PRIu64 " fs_discard=%" PRIu64
+              " noclip=%" PRIu64 "\n",
               (now - t0) / 1e9, (now - last) / 1e9, d.submits, d.batches,
               d.vtc_jobs, d.frag_jobs,
               d.batches ? (double)d.bos / d.batches : 0.0, d.reissued,
@@ -122,7 +125,9 @@ panvk_valk_stats_print(void)
               d.barrier_rp_splits, d.dep_now, d.dep_lazy, d.dep_lazy_resolved,
               d.rp_merge_ends, d.rp_merges, d.rp_merge_splits,
               d.compute_folds, d.copy_merges,
-              d.copy_merge_no_window, d.copy_merge_fs_unknown);
+              d.copy_merge_no_window, d.copy_merge_fs_unknown, d.draws,
+              d.late_update, d.late_kill, d.roa_zs, d.roa_color, d.fs_discard,
+              d.noclip);
       prev = c;
       last = now;
    }
