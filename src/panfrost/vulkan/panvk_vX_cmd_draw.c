@@ -1082,6 +1082,29 @@ panvk_per_arch(cmd_prepare_draw_sysvals)(struct panvk_cmd_buffer *cmdbuf,
    }
 #endif
 
+#if PAN_ARCH == 9
+   /* LOCAL (Valkyrie, RP4-90): depth bias for the polygon mode GS. */
+   if (cmdbuf->state.gfx.gs.shader) {
+      const struct vk_rasterization_state *rs =
+         &cmdbuf->vk.dynamic_graphics_state.rs;
+      const VkFormat zf = cmdbuf->state.gfx.render.z_attachment.fmt;
+      float r = 0.0f;
+      if (zf == VK_FORMAT_D16_UNORM || zf == VK_FORMAT_D16_UNORM_S8_UINT)
+         r = 1.0f / 65536.0f;
+      else if (zf == VK_FORMAT_X8_D24_UNORM_PACK32 ||
+               zf == VK_FORMAT_D24_UNORM_S8_UINT)
+         r = 1.0f / 16777216.0f;
+      const bool on = rs->depth_bias.enable && zf != VK_FORMAT_UNDEFINED;
+      set_gfx_sysval(cmdbuf, dirty_sysvals, vs.db_constant,
+                     on ? rs->depth_bias.constant_factor : 0.0f);
+      set_gfx_sysval(cmdbuf, dirty_sysvals, vs.db_r, r);
+      set_gfx_sysval(cmdbuf, dirty_sysvals, vs.db_slope,
+                     on ? rs->depth_bias.slope_factor : 0.0f);
+      set_gfx_sysval(cmdbuf, dirty_sysvals, vs.db_clamp,
+                     on ? rs->depth_bias.clamp : 0.0f);
+   }
+#endif
+
    if (dyn_gfx_state_dirty(cmdbuf, INPUT_ATTACHMENT_MAP))
       prepare_iam_sysvals(cmdbuf, dirty_sysvals);
 

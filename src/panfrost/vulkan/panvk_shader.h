@@ -211,6 +211,12 @@ struct panvk_graphics_sysvals {
        * primitives whose index is not vp_plus1 - 1 (the draw is issued
        * once per viewport, see panvk_lower_gs_viewport_select()). */
       uint32_t vp_plus1;
+      /* LOCAL (Valkyrie, RP4-90): depth bias of polygons drawn as lines or
+       * points (the hardware biases triangles only), applied by the polygon
+       * mode passthrough GS. db_r: minimum resolvable depth difference of a
+       * UNORM depth format, 0 = float format (r from the primitive's depth).
+       * constant/slope 0 when depth bias is off. */
+      float db_constant, db_r, db_slope, db_clamp;
 #endif
    } vs;
 

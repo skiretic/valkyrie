@@ -3041,6 +3041,102 @@ panvk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
 /* LOCAL (Valkyrie, RP4-71): transform feedback without an application GS =
  * libpoly's passthrough GS (as Honeykrisp's hk_handle_passthrough_gs()),
  * whose rasterization variant writes the VS's hardware varying layout. */
+#if PAN_ARCH == 9
+/* LOCAL (Valkyrie, RP4-90): Vulkan applies depth bias to polygons drawn as
+ * lines or points too, Mali only biases triangles. The polygon mode GS
+ * computes the bias of its triangle (constant * r + slope * max(|dz/dx|,
+ * |dz/dy|) in window space, clamped) and moves every emitted vertex by it. */
+static void
+panvk_polymode_depth_bias(nir_shader *nir)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
+   nir_def *scale = load_sysval(&b, graphics, 32, viewport.scale);
+   nir_def *k = load_sysval(&b, graphics, 32, vs.db_constant);
+   nir_def *rr = load_sysval(&b, graphics, 32, vs.db_r);
+   nir_def *slope = load_sysval(&b, graphics, 32, vs.db_slope);
+   nir_def *clamp = load_sysval(&b, graphics, 32, vs.db_clamp);
+
+   nir_io_semantics psem = {.location = VARYING_SLOT_POS, .num_slots = 1};
+   nir_def *w[3];
+   for (unsigned v = 0; v < 3; v++) {
+      nir_def *p = nir_load_per_vertex_input(&b, 4, 32, nir_imm_int(&b, v),
+                                             nir_imm_int(&b, 0),
+                                             .io_semantics = psem,
+                                             .dest_type = nir_type_float32);
+      nir_def *ndc = nir_fdiv(&b, nir_trim_vector(&b, p, 3),
+                              nir_channel(&b, p, 3));
+      w[v] = nir_fmul(&b, ndc, scale); /* window space minus the offsets */
+   }
+   nir_def *e1 = nir_fsub(&b, w[1], w[0]), *e2 = nir_fsub(&b, w[2], w[0]);
+   nir_def *n = nir_cross3(&b, e1, e2);
+   nir_def *nz = nir_channel(&b, n, 2);
+   nir_def *m = nir_fdiv(&b,
+                         nir_fmax(&b, nir_fabs(&b, nir_channel(&b, n, 0)),
+                                  nir_fabs(&b, nir_channel(&b, n, 1))),
+                         nir_fabs(&b, nz));
+   m = nir_bcsel(&b, nir_feq_imm(&b, nz, 0.0), nir_imm_float(&b, 0.0), m);
+
+   /* Float depth: r = 2^(exponent of the largest |z| - 23); the offsets
+    * matter here, so use z + offset.z. */
+   nir_def *oz = nir_channel(&b, load_sysval(&b, graphics, 32, viewport.offset), 2);
+   nir_def *zmax = nir_imm_float(&b, 0.0);
+   for (unsigned v = 0; v < 3; v++)
+      zmax = nir_fmax(&b, zmax,
+                      nir_fabs(&b, nir_fadd(&b, nir_channel(&b, w[v], 2), oz)));
+   nir_def *rf = nir_ldexp(&b, nir_imm_float(&b, 1.0),
+                           nir_iadd_imm(&b, nir_frexp_exp(&b, zmax), -24));
+   nir_def *r = nir_bcsel(&b, nir_feq_imm(&b, rr, 0.0), rf, rr);
+
+   nir_def *bias = nir_ffma(&b, k, r, nir_fmul(&b, slope, m));
+   bias = nir_bcsel(&b, nir_flt_imm(&b, clamp, 0.0), nir_fmax(&b, bias, clamp),
+                    nir_bcsel(&b, nir_fgt_imm(&b, clamp, 0.0),
+                              nir_fmin(&b, bias, clamp), bias));
+   /* Clip space: z += bias * w / scale.z. */
+   nir_def *sz = nir_channel(&b, scale, 2);
+   nir_def *dz_per_w = nir_bcsel(&b, nir_feq_imm(&b, sz, 0.0),
+                                 nir_imm_float(&b, 0.0), nir_fdiv(&b, bias, sz));
+
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_store_output ||
+             nir_intrinsic_io_semantics(intr).location != VARYING_SLOT_POS)
+            continue;
+         /* poly_nir_passthrough_gs() stores the position one component at
+          * a time, each a channel of the vertex's input load: z is
+          * component 2, w comes from the same load. */
+         const unsigned c = nir_intrinsic_component(intr);
+         nir_def *v = intr->src[0].ssa;
+         if (c + v->num_components <= 2 || c > 2)
+            continue;
+         nir_def *pos = NULL;
+         if (v->num_components == 4 && c == 0) {
+            pos = v;
+         } else if (v->num_components == 1 && c == 2 &&
+                    nir_def_instr(v)->type == nir_instr_type_alu) {
+            nir_alu_instr *mov = nir_def_as_alu(v);
+            if (mov->op == nir_op_mov &&
+                mov->src[0].src.ssa->num_components == 4)
+               pos = mov->src[0].src.ssa;
+         }
+         assert(pos && "polygon mode GS: unexpected position store");
+         if (!pos)
+            continue;
+         b.cursor = nir_before_instr(instr);
+         nir_def *z = nir_ffma(&b, dz_per_w, nir_channel(&b, pos, 3),
+                               nir_channel(&b, pos, 2));
+         nir_src_rewrite(&intr->src[0],
+                         v->num_components == 4
+                            ? nir_vector_insert_imm(&b, v, z, 2) : z);
+      }
+   }
+   nir_progress(true, impl, nir_metadata_control_flow);
+}
+#endif
+
 /* Builds a passthrough GS for vs into *slot (under vs->xfb.lock). xfb: carry
  * the VS's transform feedback; polygon_mode/cull_det: see
  * poly_passthrough_gs_key. */
@@ -3113,6 +3209,10 @@ panvk_build_passthrough_gs(struct panvk_device *dev, struct panvk_shader *vs,
    b.shader->info.internal = false;
    poly_nir_passthrough_gs(&b, key);
    free(key);
+#if PAN_ARCH == 9
+   if (polygon_mode)
+      panvk_polymode_depth_bias(b.shader);
+#endif
 
    const struct vk_pipeline_robustness_state rs = {
       .images = VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT,
