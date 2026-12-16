@@ -1416,6 +1416,19 @@ panvk_lower_nir_io(nir_shader *nir)
    NIR_PASS(_, nir, nir_opt_dce);
 }
 
+/* LOCAL (Valkyrie, RP4-90 perf): see panvk_shader_variant::fs.clip_only_discard. */
+static void
+panvk_fs_noclip_earlyzs(struct panvk_shader_variant *shader)
+{
+   struct pan_shader_info info = shader->info;
+   info.fs.can_discard = false;
+   info.fs.sidefx = info.writes_global;
+   shader->fs.earlyzs_lut_noclip = pan_earlyzs_analyze(&info, PAN_ARCH);
+   shader->fs.can_fpk_noclip =
+      !info.fs.writes_depth && !info.fs.writes_stencil &&
+      !info.fs.writes_coverage && !info.fs.outputs_read;
+}
+
 static VkResult
 panvk_compile_nir(struct panvk_device *dev, nir_shader *nir,
                   VkShaderCreateFlagsMESA internal_flags,
@@ -1580,6 +1593,7 @@ panvk_compile_nir(struct panvk_device *dev, nir_shader *nir,
 
    case MESA_SHADER_FRAGMENT:
       shader->fs.earlyzs_lut = pan_earlyzs_analyze(&shader->info, PAN_ARCH);
+      panvk_fs_noclip_earlyzs(shader);
       break;
 
    default:
@@ -2732,6 +2746,9 @@ panvk_compile_shader(struct panvk_device *dev,
       if (PANVK_DEBUG(DXVK))
          panvk_split_clip_cull_io(nir);
 
+      const bool app_discard = nir->info.fs.uses_discard;
+      bool clip_lowered = false;
+
       if (PANVK_DEBUG(DXVK) && !PANVK_DEBUG(NO_FS_CLIP) &&
           dev->vk.enabled_features.shaderClipDistance) {
          unsigned clip_mask = 0xff;
@@ -2743,8 +2760,10 @@ panvk_compile_shader(struct panvk_device *dev,
             clip_mask = (c0 ? BITFIELD_MASK(c0->ncomps) : 0) |
                         (c1 ? BITFIELD_MASK(c1->ncomps) << 4 : 0);
          }
-         if (clip_mask)
+         if (clip_mask) {
             panvk_lower_clip_fs(nir, clip_mask);
+            clip_lowered = true;
+         }
       }
       if (PANVK_DEBUG(DXVK) && !PANVK_DEBUG(NO_FS_CLIP) &&
           dev->vk.enabled_features.shaderCullDistance) {
@@ -2756,9 +2775,13 @@ panvk_compile_shader(struct panvk_device *dev,
                (pan_varying_layout_find_slot(vs_varying_layout,
                                              PANVK_CULL_IND_SLOT + 1) ? 2 : 0);
          }
-         if (cull_slots)
+         if (cull_slots) {
             panvk_lower_cull_dist_fs(nir, cull_slots);
+            clip_lowered = true;
+         }
       }
+      variant->fs.clip_only_discard =
+         clip_lowered && !app_discard && !PANVK_DEBUG(NO_CLIP_DROP);
 #endif
 
       pan_nir_lower_mediump_io(nir);
@@ -3175,6 +3198,9 @@ panvk_deserialize_shader_variant(struct vk_device *vk_dev,
 
    case MESA_SHADER_FRAGMENT:
       shader->fs.earlyzs_lut = pan_earlyzs_analyze(&shader->info, PAN_ARCH);
+      panvk_fs_noclip_earlyzs(shader);
+      blob_copy_bytes(blob, &shader->fs.clip_only_discard,
+                      sizeof(shader->fs.clip_only_discard));
       blob_copy_bytes(blob, &shader->fs.input_attachment_read,
                       sizeof(shader->fs.input_attachment_read));
       blob_copy_bytes(blob, &shader->fs.tile_image_color_read,
@@ -3366,6 +3392,8 @@ panvk_shader_serialize_variant(struct vk_device *vk_dev,
       break;
 
    case MESA_SHADER_FRAGMENT:
+      blob_write_bytes(blob, &shader->fs.clip_only_discard,
+                       sizeof(shader->fs.clip_only_discard));
       blob_write_bytes(blob, &shader->fs.input_attachment_read,
                        sizeof(shader->fs.input_attachment_read));
       blob_write_bytes(blob, &shader->fs.tile_image_color_read,
