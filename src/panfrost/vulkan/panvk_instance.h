@@ -64,6 +64,12 @@ enum panvk_debug_flags {
  * filled) and multiViewport (viewport/scissor 0 is used for every
  * primitive). Off by default. */
 #define PANVK_DEBUG_DXVK (1ull << 42)
+/* LOCAL (Valkyrie, RP4-90 perf): measurement knobs for the DXVK switch.
+ * no_fs_clip skips the FS clip/cull tests (WRONG with live clip planes; an
+ * upper bound of their cost). no_clip_drop keeps VS clip distances that are
+ * the constant 0 (the A side of the drop in panvk_drop_zero_clip_stores()). */
+#define PANVK_DEBUG_NO_FS_CLIP (1ull << 50)
+#define PANVK_DEBUG_NO_CLIP_DROP (1ull << 51)
 
 extern uint64_t panvk_debug;
 
