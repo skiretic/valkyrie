@@ -5059,6 +5059,14 @@ panvk_per_arch(CmdDrawIndexed)(VkCommandBuffer commandBuffer,
    assert(firstInstance < INT32_MAX);
 
 #if PAN_ARCH == 9
+   /* LOCAL (Valkyrie, RP4-90): with nullDescriptor (PANVK_DEBUG=dxvk) a null
+    * index buffer is legal and reads as index 0. v9 has no index buffer size
+    * to bound the fetch, so the draw is dropped: every primitive would be
+    * degenerate at vertex 0 except points (and side effects such as vertex
+    * stores and statistics are skipped). */
+   if (!cmdbuf->state.gfx.ib.buf)
+      return;
+
    /* LOCAL (Valkyrie V5): cut draws larger than a tiler heap, see
     * jm_heap_budget(). */
    /* LOCAL (Valkyrie, RP4-72): GS draws as in CmdDraw. */

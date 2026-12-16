@@ -41,6 +41,13 @@ panvk_gs_enabled(const struct panvk_instance *instance)
    return PAN_ARCH >= 10 && instance->drirc.misc.enable_gs_xfb;
 }
 
+/* LOCAL (Valkyrie, RP4-90): PANVK_DEBUG=dxvk, see panvk_instance.h. */
+static bool
+panvk_dxvk_compat(void)
+{
+   return PAN_ARCH == 9 && PANVK_DEBUG(DXVK);
+}
+
 /* We reserve one ubo for push constant, one for sysvals and one per-set for the
  * descriptor metadata  */
 #define RESERVED_UBO_COUNT                   6
@@ -110,7 +117,7 @@ panvk_per_arch(get_physical_device_extensions)(
       .KHR_pipeline_library = true,
       .KHR_push_descriptor = true,
       .KHR_relaxed_block_layout = true,
-      .KHR_robustness2 = PAN_ARCH >= 10,
+      .KHR_robustness2 = PAN_ARCH >= 10 || panvk_dxvk_compat(),
       .KHR_sampler_mirror_clamp_to_edge = true,
       .KHR_sampler_ycbcr_conversion = true,
       .KHR_separate_depth_stencil_layouts = true,
@@ -222,7 +229,7 @@ panvk_per_arch(get_physical_device_extensions)(
       .EXT_queue_family_foreign = true,
       .EXT_rasterization_order_attachment_access = PAN_ARCH >= 9,
       .EXT_rgba10x6_formats = PAN_ARCH >= 11,
-      .EXT_robustness2 = PAN_ARCH >= 10,
+      .EXT_robustness2 = PAN_ARCH >= 10 || panvk_dxvk_compat(),
       /* LOCAL (Valkyrie, RP4-71): transform feedback through libpoly, v9
        * JM only (PANVK_DEBUG=no_xfb hides it). */
       .EXT_transform_feedback = PAN_ARCH == 9 && !PANVK_DEBUG(NO_XFB),
@@ -344,12 +351,12 @@ panvk_per_arch(get_physical_device_features)(
       .drawIndirectFirstInstance = true,
       .depthClamp = true,
       .depthBiasClamp = true,
-      .fillModeNonSolid = false,
+      .fillModeNonSolid = panvk_dxvk_compat(), /* RP4-90: drawn filled */
       .depthBounds = false,
       .wideLines = true,
       .largePoints = true,
       .alphaToOne = false,
-      .multiViewport = false,
+      .multiViewport = panvk_dxvk_compat(), /* RP4-90: viewport 0 only */
       .samplerAnisotropy = true,
       .textureCompressionETC2 = has_texture_compression_etc2(device),
       .textureCompressionASTC_LDR = has_texture_compression_astc_ldr(device),
@@ -377,8 +384,8 @@ panvk_per_arch(get_physical_device_features)(
       .shaderSampledImageArrayDynamicIndexing = true,
       .shaderStorageBufferArrayDynamicIndexing = true,
       .shaderStorageImageArrayDynamicIndexing = true,
-      .shaderClipDistance = false,
-      .shaderCullDistance = false,
+      .shaderClipDistance = panvk_dxvk_compat(), /* RP4-90: FS discard */
+      .shaderCullDistance = panvk_dxvk_compat(), /* RP4-90: ignored */
       .shaderFloat64 = false,
       .shaderInt64 = true,
       .shaderInt16 = true,
@@ -679,9 +686,9 @@ panvk_per_arch(get_physical_device_features)(
       .pipelineExecutableInfo = true,
 
       /* VK_KHR_robustness2 */
-      .robustBufferAccess2 = PAN_ARCH >= 11,
+      .robustBufferAccess2 = PAN_ARCH >= 11 || panvk_dxvk_compat(),
       .robustImageAccess2 = false,
-      .nullDescriptor = PAN_ARCH >= 10,
+      .nullDescriptor = PAN_ARCH >= 10 || panvk_dxvk_compat(),
 
       /* VK_EXT_shader_tile_image */
       .shaderTileImageColorReadAccess = PAN_ARCH >= 9,
@@ -1040,7 +1047,7 @@ panvk_per_arch(get_physical_device_properties)(
       .maxDrawIndirectCount = PAN_ARCH >= 9 ? UINT32_MAX : 1,
       .maxSamplerLodBias = (float)INT16_MAX / 256.0f,
       .maxSamplerAnisotropy = 16,
-      .maxViewports = 1,
+      .maxViewports = panvk_dxvk_compat() ? 16 : 1,
       .maxViewportDimensions = {MAX_FRAMEBUFFER_DIMENSION, MAX_FRAMEBUFFER_DIMENSION},
       .viewportBoundsRange = {-2.0f * MAX_FRAMEBUFFER_DIMENSION, 2.0f * MAX_FRAMEBUFFER_DIMENSION - 1.0f},
       .viewportSubPixelBits = 0,
@@ -1080,9 +1087,9 @@ panvk_per_arch(get_physical_device_properties)(
       .timestampPeriod = PAN_ARCH == 7 || PAN_ARCH >= 9
                             ? panvk_get_gpu_system_timestamp_period(device)
                             : 0,
-      .maxClipDistances = 0,
-      .maxCullDistances = 0,
-      .maxCombinedClipAndCullDistances = 0,
+      .maxClipDistances = panvk_dxvk_compat() ? 8 : 0,
+      .maxCullDistances = panvk_dxvk_compat() ? 8 : 0,
+      .maxCombinedClipAndCullDistances = panvk_dxvk_compat() ? 8 : 0,
       .discreteQueuePriorities = 2,
       .pointSizeRange = {pointSizeRangeMin, pointSizeRangeMax},
       .lineWidthRange = {0.0, 7.9921875},

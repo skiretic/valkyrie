@@ -55,6 +55,14 @@ enum panvk_debug_flags {
 /* LOCAL (Valkyrie, RP4-71): PANVK_DEBUG=no_pgq hides
  * VK_EXT_primitives_generated_query on v9 JM. */
 #define PANVK_DEBUG_NO_PGQ (1ull << 41)
+/* LOCAL (Valkyrie, RP4-90): PANVK_DEBUG=dxvk, opt-in DXVK compatibility on v9
+ * JM (research/windows-x86-stress.md in the rp4pro repo). Advertises what
+ * DXVK requires and Mali v9 lacks: shaderClipDistance (fragment-shader
+ * discard), robustness2 nullDescriptor + robustBufferAccess2, and three
+ * NON-CONFORMANT stand-ins: fillModeNonSolid (line/point polygons draw
+ * filled), multiViewport (viewport/scissor 0 is used for every primitive)
+ * and shaderCullDistance (cull distances are ignored). Off by default. */
+#define PANVK_DEBUG_DXVK (1ull << 42)
 
 extern uint64_t panvk_debug;
 

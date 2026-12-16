@@ -829,6 +829,27 @@ panvk_preprocess_nir(struct vk_physical_device *vk_pdev,
    NIR_PASS(_, nir, lower_layer_writes);
 #endif
 
+#if PAN_ARCH == 9
+   /* LOCAL (Valkyrie, RP4-90): PANVK_DEBUG=dxvk advertises
+    * shaderCullDistance without hardware behind it: cull distances are
+    * ignored (the primitive is kept). Turning the output into a temporary
+    * lets DCE remove the writes. Clip distances stay outputs and are applied
+    * by a fragment-shader discard (panvk_compile_shader()). */
+   if (PANVK_DEBUG(DXVK) && nir->info.stage != MESA_SHADER_FRAGMENT) {
+      bool cull = false;
+      nir_foreach_shader_out_variable(var, nir) {
+         if (var->data.location == VARYING_SLOT_CULL_DIST0) {
+            var->data.mode = nir_var_shader_temp;
+            cull = true;
+         }
+      }
+      if (cull) {
+         nir_fixup_deref_modes(nir);
+         nir->info.cull_distance_array_size = 0;
+      }
+   }
+#endif
+
    NIR_PASS(_, nir, nir_lower_io_vars_to_temporaries,
             nir_shader_get_entrypoint(nir), nir_var_shader_out);
 
@@ -2299,6 +2320,29 @@ panvk_compile_shader(struct panvk_device *dev,
 
       nir_assign_io_var_locations(nir, nir_var_shader_out);
       panvk_lower_nir_io(nir);
+
+#if PAN_ARCH == 9
+      /* LOCAL (Valkyrie, RP4-90): shaderClipDistance (PANVK_DEBUG=dxvk) on
+       * hardware without clip planes: discard fragments whose interpolated
+       * clip distance is negative. With the VS known, read exactly the
+       * components it writes (LD_VAR_BUF needs the slot); without it, read
+       * all eight through the link-time attribute descriptors, which give
+       * 0 for clip distances the VS does not write (no discard). */
+      if (PANVK_DEBUG(DXVK) && dev->vk.enabled_features.shaderClipDistance) {
+         unsigned clip_mask = 0xff;
+         if (vs_varying_layout) {
+            const struct pan_varying_slot *c0 = pan_varying_layout_find_slot(
+               vs_varying_layout, VARYING_SLOT_CLIP_DIST0);
+            const struct pan_varying_slot *c1 = pan_varying_layout_find_slot(
+               vs_varying_layout, VARYING_SLOT_CLIP_DIST1);
+            clip_mask = (c0 ? BITFIELD_MASK(c0->ncomps) : 0) |
+                        (c1 ? BITFIELD_MASK(c1->ncomps) << 4 : 0);
+         }
+         if (clip_mask)
+            NIR_PASS(_, nir, nir_lower_clip_fs, clip_mask, false, true);
+      }
+#endif
+
       pan_nir_lower_mediump_io(nir);
 
       /* Lower FS outputs now so that we can lower load_blend_descriptor_pan
