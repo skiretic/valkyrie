@@ -952,10 +952,15 @@ panvk_hash_state(struct vk_physical_device *device,
     * clip/cull dEQP fails after a switch-off run) and the reverse. Only
     * hashed with the switch on: the default path keeps its keys. */
    if (PANVK_DEBUG(DXVK)) {
-      const uint8_t dxvk_key[3] = {
+      /* fillModeNonSolid: the VS SW variant (see also the polygon mode
+       * hashed above); multiViewport: the GS rasterization variant's
+       * viewport select (panvk_lower_gs_viewport_select()). */
+      const uint8_t dxvk_key[5] = {
          1,
          enabled_features && enabled_features->shaderClipDistance,
          enabled_features && enabled_features->shaderCullDistance,
+         enabled_features && enabled_features->fillModeNonSolid,
+         enabled_features && enabled_features->multiViewport,
       };
       _mesa_blake3_update(&blake3_ctx, dxvk_key, sizeof(dxvk_key));
    }
