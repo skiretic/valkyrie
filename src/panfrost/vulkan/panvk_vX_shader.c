@@ -797,11 +797,10 @@ panvk_lower_vs_vertex_guard(nir_shader *nir, bool robust_vertex_inputs)
 }
 #endif
 
-/* LOCAL (Valkyrie, RP4-90 debug knob): VALK_NANSCRUB=all|LO-HI replaces
- * NaN/Inf in fragment shader colour outputs by 0, in every FS (all) or in
- * those whose SPIR-V blake3 starts with a byte in [LO, HI] (hex). Used to
- * find which pass makes the non-finite values behind Heaven's black blocks
- * (bisect on the hash byte). Unset = no change. The test is on the bits, so
+/* LOCAL (Valkyrie, RP4-90 debug knob): VALK_NANSCRUB=SPEC replaces
+ * NaN/Inf in fragment shader colour outputs by 0, in the FS whose SPIR-V
+ * blake3 matches SPEC (see panvk_nanscrub()). Used to find which pass makes
+ * the non-finite values behind Heaven's black blocks. Unset = no change. The test is on the bits, so
  * no float fast-math rule can fold it away. */
 static bool
 panvk_nanscrub_store(nir_builder *b, nir_intrinsic_instr *intr, void *data)
@@ -826,17 +825,40 @@ panvk_nanscrub_store(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    return true;
 }
 
+static bool
+panvk_nanscrub_match(const char *spec, const blake3_hash h)
+{
+   if (!strcmp(spec, "all"))
+      return true;
+   char hex[BLAKE3_HEX_LEN];
+   _mesa_blake3_format(hex, h);
+   bool neg = spec[0] == '!';
+   if (neg)
+      spec++;
+   bool hit = false;
+   for (const char *t = spec; *t && !hit;) {
+      size_t n = strcspn(t, ",");
+      unsigned lo, hi;
+      char tok[BLAKE3_HEX_LEN];
+      snprintf(tok, sizeof(tok), "%.*s", (int)MIN2(n, sizeof(tok) - 1), t);
+      if (sscanf(tok, "%x-%x", &lo, &hi) == 2 && strchr(tok, '-'))
+         hit = h[0] >= lo && h[0] <= hi;
+      else
+         hit = n && !strncmp(hex, tok, strlen(tok));
+      t += n + (t[n] == ',');
+   }
+   return hit != neg;
+}
+
 static void
 panvk_nanscrub(nir_shader *nir)
 {
+   /* Spec: "all", or a comma list of tokens, each LO-HI (first hash byte, hex)
+    * or a hex prefix of the blake3; a leading '!' inverts the match. */
    const char *spec = getenv("VALK_NANSCRUB");
    if (!spec || nir->info.stage != MESA_SHADER_FRAGMENT || nir->info.internal)
       return;
-   unsigned lo = 0, hi = 255;
-   if (strcmp(spec, "all") && sscanf(spec, "%x-%x", &lo, &hi) != 2)
-      return;
-   unsigned h0 = nir->info.source_blake3[0] & 0xff;
-   if (h0 < lo || h0 > hi)
+   if (!panvk_nanscrub_match(spec, nir->info.source_blake3))
       return;
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, panvk_nanscrub_store,
             nir_metadata_control_flow, NULL);
