@@ -3990,6 +3990,13 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
 }
 
 #if PAN_ARCH == 9
+/* LOCAL (Valkyrie, RP4-90): indices an out-of-range indexed draw is copied
+ * into under robustBufferAccess2 (PANVK_DEBUG=dxvk), see
+ * panlib_draw_indexed_indirect_helper(). */
+#define PANVK_ROBUST_INDEX_CAP 4096
+#endif
+
+#if PAN_ARCH == 9
 /* Indirect draw of the hardware VS. first_dep is a job of the current batch
  * the draw must wait on (the GS jobs of jm_draw_gs_indirect()), or 0. */
 static void
@@ -4120,6 +4127,16 @@ jm_draw_indirect(struct panvk_cmd_buffer *cmdbuf,
          panlib_1d_with_jm_deps(1, range_job, 0);
 
       if (draw->info.index.index_size) {
+         /* LOCAL (Valkyrie, RP4-90): robustBufferAccess2 index fetch, see
+          * panlib_draw_indexed_indirect_helper(). */
+         uint64_t robust_indices = 0;
+         if (PANVK_DEBUG(DXVK) &&
+             cmdbuf->vk.base.device->enabled_features.robustBufferAccess2) {
+            struct pan_ptr mem = panvk_cmd_alloc_dev_mem(
+               cmdbuf, desc,
+               PANVK_ROBUST_INDEX_CAP * draw->info.index.index_size, 4);
+            robust_indices = mem.gpu;
+         }
          const struct panlib_draw_indexed_indirect_helper_args args = {
             .cmd = draw->info.indirect.buffer_dev_addr,
             .idvs_job = draw->jobs.idvs.gpu,
@@ -4130,6 +4147,10 @@ jm_draw_indirect(struct panvk_cmd_buffer *cmdbuf,
             .attribs = attribs_dev_addr,
             .attrib_infos = attrib_infos_dev_addr,
             .attribs_mask = attribs_mask,
+            .robust_indices = robust_indices,
+            .index_count_max =
+               draw->info.index.buffer_size / draw->info.index.index_size,
+            .robust_index_cap = PANVK_ROBUST_INDEX_CAP,
          };
          panlib_draw_indexed_indirect_helper_struct(&precomp_ctx, indirect_grid,
                                                     indirect_barrier, args);
@@ -5097,6 +5118,39 @@ panvk_per_arch(CmdDrawIndexed)(VkCommandBuffer commandBuffer,
    if (!jm_bind_null_ib(cmdbuf, ((uint64_t)firstIndex + indexCount) *
                                    cmdbuf->state.gfx.ib.index_size))
       return;
+
+   /* LOCAL (Valkyrie, RP4-90): robustBufferAccess2, a draw that reads past
+    * the bound index range goes through the indirect path, whose helper
+    * reads the indices past the range as 0 (panlib_draw_indexed_indirect_
+    * helper()). */
+   if (PANVK_DEBUG(DXVK) &&
+       cmdbuf->vk.base.device->enabled_features.robustBufferAccess2 &&
+       ((uint64_t)firstIndex + indexCount) * cmdbuf->state.gfx.ib.index_size >
+          cmdbuf->state.gfx.ib.size) {
+      struct pan_ptr cmd_mem = panvk_cmd_alloc_dev_mem(
+         cmdbuf, desc, sizeof(VkDrawIndexedIndirectCommand), 4);
+      if (!cmd_mem.gpu)
+         return;
+      *(VkDrawIndexedIndirectCommand *)cmd_mem.cpu =
+         (VkDrawIndexedIndirectCommand){
+            .indexCount = indexCount,
+            .instanceCount = instanceCount,
+            .firstIndex = firstIndex,
+            .vertexOffset = vertexOffset,
+            .firstInstance = firstInstance,
+         };
+      struct panvk_draw_data draw = {
+         .info = {
+            .index = panvk_draw_info_index(cmdbuf, 0),
+            .indirect.buffer_dev_addr = cmd_mem.gpu,
+            .indirect.draw_count = 1,
+            .indirect.stride = sizeof(VkDrawIndexedIndirectCommand),
+            .prim = panvk_get_client_prim(cmdbuf),
+         },
+      };
+      panvk_cmd_draw_indirect(cmdbuf, &draw);
+      return;
+   }
 
    /* LOCAL (Valkyrie V5): cut draws larger than a tiler heap, see
     * jm_heap_budget(). */

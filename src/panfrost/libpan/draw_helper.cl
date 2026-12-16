@@ -193,12 +193,34 @@ panlib_draw_indexed_indirect_helper(
    global uint32_t *first_instance_sysval, uint32_t index_size,
    global struct mali_attribute_packed *attribs,
    global struct libpan_draw_helper_attrib_info *attrib_infos,
-   uint32_t attribs_mask)
+   uint32_t attribs_mask, global uint8_t *robust_indices,
+   uint32_t index_count_max, uint32_t robust_index_cap)
 {
-   const uint64_t indices =
+   uint64_t indices =
       index_buffer_ptr + (uint64_t)cmd->firstIndex * index_size;
+   uint32_t index_count = cmd->indexCount;
 
-   panlib_patch_malloc_vertex_job(idvs_job, cmd->indexCount, cmd->vertexOffset,
+   /* LOCAL (Valkyrie, RP4-90): robustBufferAccess2 under PANVK_DEBUG=dxvk.
+    * v9 has no index buffer size to bound the fetch: an index past the bound
+    * range (index_count_max indices) must read as 0. When the draw reads
+    * past it, copy its indices into robust_indices (robust_index_cap
+    * indices), zeros past the range, and draw from there. Draws larger than
+    * the cap are cut to it. */
+   if (robust_indices &&
+       (uint64_t)cmd->firstIndex + index_count > index_count_max) {
+      const uint32_t n = min(index_count, robust_index_cap);
+      global const uint8_t *src = (global const uint8_t *)index_buffer_ptr;
+      for (uint32_t i = 0; i < n; i++) {
+         const uint64_t pos = (uint64_t)cmd->firstIndex + i;
+         for (uint32_t k = 0; k < index_size; k++)
+            robust_indices[i * index_size + k] =
+               pos < index_count_max ? src[pos * index_size + k] : 0;
+      }
+      indices = (uint64_t)(uintptr_t)robust_indices;
+      index_count = n;
+   }
+
+   panlib_patch_malloc_vertex_job(idvs_job, index_count, cmd->vertexOffset,
                                   0, cmd->instanceCount, indices);
    panlib_patch_instance_attribs(attribs, attrib_infos, attribs_mask,
                                  cmd->firstInstance);
