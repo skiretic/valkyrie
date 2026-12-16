@@ -15,6 +15,7 @@
 #include "panvk_buffer_view.h"
 #include "panvk_device.h"
 #include "panvk_entrypoints.h"
+#include "panvk_instance.h"
 #include "panvk_priv_bo.h"
 
 #include "pan_afbc.h"
@@ -56,6 +57,13 @@ panvk_per_arch(CreateBufferView)(VkDevice _device,
       };
 #if PAN_ARCH >= 9
       GENX(pan_buffer_texture_emit)(&bview, &view->descs.buf);
+#if PAN_ARCH == 9
+      /* LOCAL (Valkyrie, RP4-90): dword 6 = the conversion an out-of-range
+       * read uses under PANVK_DEBUG=dxvk (robustBufferAccess2): zero, with
+       * alpha 1 when the format has none. See panvk_vX_shader.c. */
+      if (PANVK_DEBUG(DXVK))
+         view->descs.buf.opaque[6] = panvk_texel_oob_cvt(pfmt);
+#endif
 #else
       GENX(pan_buffer_texture_emit)(&bview, &view->descs.attrib_buf,
                                     &view->descs.attrib);

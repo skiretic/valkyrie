@@ -997,7 +997,7 @@ is_robust_texel_buf_intr(const nir_intrinsic_instr *intr,
                          UNUSED const void *data)
 {
    switch (intr->intrinsic) {
-   case nir_intrinsic_image_deref_load:
+   /* Loads: panvk_v9_lower_robust_texel_loads (format-aware OOB value). */
    case nir_intrinsic_image_deref_store:
    case nir_intrinsic_image_deref_atomic:
    case nir_intrinsic_image_deref_atomic_swap:
@@ -1005,6 +1005,94 @@ is_robust_texel_buf_intr(const nir_intrinsic_instr *intr,
    default:
       return false;
    }
+}
+#endif
+
+#if PAN_ARCH == 9
+/* LOCAL (Valkyrie, RP4-90): robustBufferAccess2 / nullDescriptor reads of
+ * texel buffers under PANVK_DEBUG=dxvk. v9 texel buffer reads are LEA_BUF +
+ * LD_CVT with the conversion kept in dword 7 of the BUFFER descriptor; nothing
+ * bounds them. Vulkan wants an out-of-range texel to read as zero with the
+ * format's missing components filled in, i.e. (0,0,0,1) when the format has
+ * no alpha and (0,0,0,0) when it has. The shader does not know the format
+ * (uniform texel buffers, storage texel buffers without a format qualifier),
+ * so CreateBufferView / GetDescriptorEXT put a second conversion in dword 6:
+ * CONSTANT with 0001 or 0000. Out of range, the read goes to element 0 with
+ * that conversion (a CONSTANT format reads no memory; element 0 keeps the
+ * address inside the view anyway). A null descriptor has 0 in both dwords,
+ * which pan_nir_load_va_buf_cvt already maps to CONSTANT 0000.
+ * Runs after descriptor lowering (handles are resource-table handles). */
+static nir_def *
+panvk_v9_robust_texel_addr_cvt(nir_builder *b, nir_def *handle, nir_def *idx,
+                               nir_def **cvt_out)
+{
+   nir_def *size = pan_nir_load_va_desc(b, 1, 32, handle, 1 * 4);
+   nir_def *stride = pan_nir_load_va_desc(b, 1, 32, handle, 4 * 4);
+   /* idx < 2^28 keeps idx * stride + stride (stride <= 16) inside 32 bits;
+    * a larger index is past any 32-bit size anyway. Negative = huge. */
+   nir_def *end = nir_iadd(b, nir_imul(b, idx, stride), stride);
+   nir_def *in = nir_iand(b, nir_ult_imm(b, idx, 1u << 28), nir_uge(b, size, end));
+   in = nir_iand(b, in, nir_ine_imm(b, stride, 0));
+
+   nir_def *oob_cvt = pan_nir_load_va_desc(b, 1, 32, handle, 6 * 4);
+   nir_def *zero_cvt = nir_imm_int(b, MALI_CONSTANT << 12 |
+                                         MALI_RGB_COMPONENT_ORDER_0000);
+   oob_cvt = nir_bcsel(b, nir_ieq_imm(b, oob_cvt, 0), zero_cvt, oob_cvt);
+   *cvt_out = nir_bcsel(b, in, pan_nir_load_va_buf_cvt(b, handle), oob_cvt);
+
+   nir_def *eff_idx = nir_bcsel(b, in, idx, nir_imm_int(b, 0));
+   return nir_pack_64_2x32(b, nir_lea_buf_pan(b, handle, eff_idx));
+}
+
+struct panvk_robust_texel_ctx {
+   bool storage, uniform;
+};
+
+static bool
+panvk_v9_lower_robust_texel_load(nir_builder *b, nir_instr *instr, void *data)
+{
+   const struct panvk_robust_texel_ctx *ctx = data;
+
+   if (instr->type == nir_instr_type_intrinsic) {
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      if (!ctx->storage || intr->intrinsic != nir_intrinsic_image_load ||
+          nir_intrinsic_image_dim(intr) != GLSL_SAMPLER_DIM_BUF)
+         return false;
+
+      b->cursor = nir_before_instr(instr);
+      nir_def *cvt;
+      nir_def *addr = panvk_v9_robust_texel_addr_cvt(
+         b, intr->src[0].ssa, nir_channel(b, intr->src[1].ssa, 0), &cvt);
+      nir_def *val = nir_load_global_cvt_pan(
+         b, intr->def.num_components, intr->def.bit_size, addr, cvt,
+         .dest_type = nir_intrinsic_dest_type(intr));
+      nir_def_replace(&intr->def, val);
+      return true;
+   }
+
+   if (instr->type == nir_instr_type_tex) {
+      nir_tex_instr *tex = nir_instr_as_tex(instr);
+      if (!ctx->uniform || tex->op != nir_texop_txf ||
+          tex->sampler_dim != GLSL_SAMPLER_DIM_BUF)
+         return false;
+
+      int h = nir_tex_instr_src_index(tex, nir_tex_src_texture_handle);
+      int c = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+      if (h < 0 || c < 0)
+         return false;
+
+      b->cursor = nir_before_instr(instr);
+      nir_def *cvt;
+      nir_def *addr = panvk_v9_robust_texel_addr_cvt(
+         b, tex->src[h].src.ssa, nir_channel(b, tex->src[c].src.ssa, 0), &cvt);
+      nir_def *val = nir_load_global_cvt_pan(b, tex->def.num_components,
+                                             tex->def.bit_size, addr, cvt,
+                                             .dest_type = tex->dest_type);
+      nir_def_replace(&tex->def, val);
+      return true;
+   }
+
+   return false;
 }
 #endif
 
@@ -1324,6 +1412,21 @@ panvk_lower_nir(struct panvk_device *dev, nir_shader *nir,
 
    panvk_per_arch(nir_lower_descriptors)(nir, dev, rs, set_layout_count,
                                          set_layouts, state, desc_info);
+
+#if PAN_ARCH == 9
+   if (PANVK_DEBUG(DXVK)) {
+      const struct panvk_robust_texel_ctx rt = {
+         .storage = rs->storage_buffers ==
+                    VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT,
+         .uniform = rs->uniform_buffers ==
+                    VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT,
+      };
+      if (rt.storage || rt.uniform)
+         NIR_PASS(_, nir, nir_shader_instructions_pass,
+                  panvk_v9_lower_robust_texel_load, nir_metadata_none,
+                  (void *)&rt);
+   }
+#endif
 
    NIR_PASS(_, nir, nir_lower_var_copies);
    NIR_PASS(_, nir, nir_lower_memcpy);
