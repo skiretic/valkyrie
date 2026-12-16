@@ -1999,6 +1999,57 @@ panvk_lower_cull_dist_vs(nir_shader *nir)
       BITFIELD64_RANGE(PANVK_CULL_IND_SLOT, DIV_ROUND_UP(n, 4));
 }
 
+/* FS clip test (shaderClipDistance under PANVK_DEBUG=dxvk): discard where an
+ * enabled interpolated clip distance is negative. Reuses the driver
+ * locations of the FS's own CLIP_DIST reads (after panvk_split_clip_cull_io
+ * they are single-slot), else takes new ones. */
+static void
+panvk_lower_clip_fs(nir_shader *nir, unsigned clip_mask)
+{
+   int base[2] = {-1, -1};
+   nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *i = nir_instr_as_intrinsic(instr);
+         if (i->intrinsic != nir_intrinsic_load_input &&
+             i->intrinsic != nir_intrinsic_load_interpolated_input)
+            continue;
+         const nir_io_semantics sem = nir_intrinsic_io_semantics(i);
+         if ((sem.location == VARYING_SLOT_CLIP_DIST0 ||
+              sem.location == VARYING_SLOT_CLIP_DIST1) && sem.num_slots == 1)
+            base[sem.location - VARYING_SLOT_CLIP_DIST0] =
+               nir_intrinsic_base(i);
+      }
+   }
+
+   nir_builder b =
+      nir_builder_at(nir_before_impl(nir_shader_get_entrypoint(nir)));
+   nir_def *bary = nir_load_barycentric_pixel(&b, 32,
+                                              .interp_mode = INTERP_MODE_NONE);
+   nir_def *clipped = nir_imm_false(&b);
+   for (unsigned s = 0; s < 2; s++) {
+      const unsigned m = (clip_mask >> (s * 4)) & 0xf;
+      if (!m)
+         continue;
+      if (base[s] < 0)
+         base[s] = nir->num_inputs++;
+      nir_def *v = nir_load_interpolated_input(
+         &b, 4, 32, bary, nir_imm_int(&b, 0), .base = base[s], .component = 0,
+         .dest_type = nir_type_float32,
+         .io_semantics.location = VARYING_SLOT_CLIP_DIST0 + s,
+         .io_semantics.num_slots = 1);
+      for (unsigned c = 0; c < 4; c++) {
+         if (m & BITFIELD_BIT(c))
+            clipped = nir_ior(&b, clipped,
+                              nir_flt_imm(&b, nir_channel(&b, v, c), 0.0));
+      }
+      nir->info.inputs_read |= BITFIELD64_BIT(VARYING_SLOT_CLIP_DIST0 + s);
+   }
+   nir_discard_if(&b, clipped);
+   nir->info.fs.uses_discard = true;
+}
+
 static void
 panvk_lower_cull_dist_fs(nir_shader *nir, unsigned slot_mask)
 {
@@ -2576,7 +2627,7 @@ panvk_compile_shader(struct panvk_device *dev,
                         (c1 ? BITFIELD_MASK(c1->ncomps) << 4 : 0);
          }
          if (clip_mask)
-            NIR_PASS(_, nir, nir_lower_clip_fs, clip_mask, false, true);
+            panvk_lower_clip_fs(nir, clip_mask);
       }
       if (PANVK_DEBUG(DXVK) && dev->vk.enabled_features.shaderCullDistance) {
          unsigned cull_slots = 0x3;
