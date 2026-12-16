@@ -988,6 +988,26 @@ is_robust_ssbo_intr(const nir_intrinsic_instr *intr, UNUSED const void *data)
    }
 }
 
+#if PAN_ARCH == 9
+/* LOCAL (Valkyrie, RP4-90): robustBufferAccess2 for storage texel buffers
+ * under PANVK_DEBUG=dxvk: v9 image accesses past the buffer view are not
+ * dropped/zeroed by the hardware, so bounds-check them in the shader. */
+static bool
+is_robust_texel_buf_intr(const nir_intrinsic_instr *intr,
+                         UNUSED const void *data)
+{
+   switch (intr->intrinsic) {
+   case nir_intrinsic_image_deref_load:
+   case nir_intrinsic_image_deref_store:
+   case nir_intrinsic_image_deref_atomic:
+   case nir_intrinsic_image_deref_atomic_swap:
+      return nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_BUF;
+   default:
+      return false;
+   }
+}
+#endif
+
 static bool
 valhall_lower_get_ssbo_size(struct nir_builder *b,
                             nir_intrinsic_instr *intr, void *data)
@@ -1293,6 +1313,14 @@ panvk_lower_nir(struct panvk_device *dev, nir_shader *nir,
     */
    if (PAN_ARCH < 9)
       NIR_PASS(_, nir, pan_nir_lower_image_ms);
+
+#if PAN_ARCH == 9
+   if (PANVK_DEBUG(DXVK) &&
+       rs->storage_buffers ==
+          VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT)
+      NIR_PASS(_, nir, nir_lower_robust_access, is_robust_texel_buf_intr,
+               NULL);
+#endif
 
    panvk_per_arch(nir_lower_descriptors)(nir, dev, rs, set_layout_count,
                                          set_layouts, state, desc_info);
