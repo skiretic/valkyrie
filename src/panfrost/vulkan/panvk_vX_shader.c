@@ -943,6 +943,24 @@ panvk_hash_state(struct vk_physical_device *device,
       }
    }
 
+#if PAN_ARCH == 9
+   /* LOCAL (Valkyrie, RP4-90): PANVK_DEBUG=dxvk and the clip/cull features
+    * change the compiled code (FS clip/cull tests, clip/cull IO split,
+    * cull indicators). Without them in the key, a binary compiled with the
+    * switch off, or on a device without the feature, came back from the
+    * disk cache with them on (fast-linked FS libraries: 8 XFB stream
+    * clip/cull dEQP fails after a switch-off run) and the reverse. Only
+    * hashed with the switch on: the default path keeps its keys. */
+   if (PANVK_DEBUG(DXVK)) {
+      const uint8_t dxvk_key[3] = {
+         1,
+         enabled_features && enabled_features->shaderClipDistance,
+         enabled_features && enabled_features->shaderCullDistance,
+      };
+      _mesa_blake3_update(&blake3_ctx, dxvk_key, sizeof(dxvk_key));
+   }
+#endif
+
    _mesa_blake3_final(&blake3_ctx, blake3_out);
 }
 
