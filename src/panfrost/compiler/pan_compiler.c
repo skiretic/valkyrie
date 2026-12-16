@@ -438,6 +438,12 @@ pan_shader_update_info(struct pan_shader_info *info, nir_shader *s,
          assert(!nir_is_denorm_preserve(execution_mode, 32));
          info->ftz_fp32 = true;
       }
+
+      /* LOCAL (Valkyrie, RP4-90 test knob): PAN_FTZ_DEFAULT=1 flushes FP32
+       * denormals in shaders that ask for no FP32 denorm mode. */
+      if (!info->ftz_fp32 && !nir_is_denorm_preserve(execution_mode, 32) &&
+          debug_get_bool_option("PAN_FTZ_DEFAULT", false))
+         info->ftz_fp32 = true;
    }
 }
 
