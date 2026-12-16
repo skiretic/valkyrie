@@ -206,6 +206,14 @@ struct panvk_graphics_sysvals {
       /* LOCAL (Valkyrie, RP4-71 M2): gl_DrawID of a v9 multi-draw indirect
        * draw (one draw per command), 0 for every other draw. */
       uint32_t draw_id;
+      /* LOCAL (Valkyrie, RP4-90): robustBufferAccess2 vertex fetch under
+       * PANVK_DEBUG=dxvk, see panvk_v9_lower_robust_vs_inputs(). Per
+       * attribute: the fetch is in range if its index (raw vertex ID, or
+       * instance ID for per-instance attributes) is below attrib_limit.
+       * attrib_flags bit a = attribute a is per-instance, bit 16 + a = its
+       * format has no alpha (out of range reads (0,0,0,1), else 0). */
+      uint32_t attrib_flags;
+      uint32_t attrib_limit[MAX_VS_ATTRIBS];
 #endif
    } vs;
 
