@@ -223,6 +223,12 @@ struct panvk_cmd_graphics_state {
    } gs;
 
 #if PAN_ARCH == 9
+   /* LOCAL (Valkyrie, RP4-90): multiViewport. The viewport/scissor the
+    * sysvals and the SCISSOR word are built from: 0, except while the
+    * rasterization draw of a GS writing gl_ViewportIndex is issued once per
+    * viewport (jm_draw_rast_per_viewport()). */
+   uint32_t jm_vp;
+
    /* LOCAL (Valkyrie, RP4-71): transform feedback state. */
    struct {
       bool active;

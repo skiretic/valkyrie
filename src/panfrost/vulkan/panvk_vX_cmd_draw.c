@@ -976,7 +976,12 @@ panvk_per_arch(cmd_prepare_draw_sysvals)(struct panvk_cmd_buffer *cmdbuf,
          &cmdbuf->vk.dynamic_graphics_state.rs;
       const struct vk_viewport_state *vp =
          &cmdbuf->vk.dynamic_graphics_state.vp;
+#if PAN_ARCH == 9
+      /* LOCAL (Valkyrie, RP4-90): multiViewport, see jm_vp. */
+      const VkViewport *viewport = &vp->viewports[cmdbuf->state.gfx.jm_vp];
+#else
       const VkViewport *viewport = &vp->viewports[0];
+#endif
 
       /* Doing the viewport transform in the vertex shader and then depth
        * clipping with the viewport depth range gets a similar result to
@@ -1046,7 +1051,12 @@ panvk_per_arch(cmd_prepare_draw_sysvals)(struct panvk_cmd_buffer *cmdbuf,
    {
       const struct vk_dynamic_graphics_state *dyns =
          &cmdbuf->vk.dynamic_graphics_state;
+#if PAN_ARCH == 9
+      const VkViewport *viewport =
+         &dyns->vp.viewports[cmdbuf->state.gfx.jm_vp];
+#else
       const VkViewport *viewport = &dyns->vp.viewports[0];
+#endif
 
       /* Bifrost's and Valhall JM's (v9) rectangular line rasterization drops
        * 1px lines lying exactly on a pixel boundary for some line lengths

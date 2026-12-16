@@ -206,6 +206,11 @@ struct panvk_graphics_sysvals {
       /* LOCAL (Valkyrie, RP4-71 M2): gl_DrawID of a v9 multi-draw indirect
        * draw (one draw per command), 0 for every other draw. */
       uint32_t draw_id;
+      /* LOCAL (Valkyrie, RP4-90): multiViewport. 0 = off; else the
+       * rasterization variant of a GS writing gl_ViewportIndex drops the
+       * primitives whose index is not vp_plus1 - 1 (the draw is issued
+       * once per viewport, see panvk_lower_gs_viewport_select()). */
+      uint32_t vp_plus1;
 #endif
    } vs;
 

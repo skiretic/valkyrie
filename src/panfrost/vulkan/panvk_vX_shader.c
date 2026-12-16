@@ -1993,6 +1993,79 @@ panvk_nir_remap_outputs_to_layout(nir_shader *nir,
 }
 
 #if PAN_ARCH == 9
+/* LOCAL (Valkyrie, RP4-90): multiViewport. Mali has one viewport/scissor per
+ * draw, so the rasterization draw of a GS writing gl_ViewportIndex is issued
+ * once per viewport with that viewport's transform and scissor
+ * (jm_rast_viewports()). In each copy, vertices whose viewport index is not
+ * the copy's (sysval vs.vp_plus1 - 1; 0 = keep all) are moved to one point
+ * outside the viewport, so their primitives draw nothing. The position is
+ * written once at the end, after both outputs are known. */
+static void
+panvk_lower_gs_viewport_select(nir_shader *nir)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   NIR_PASS(_, nir, nir_lower_returns);
+
+   nir_variable *pos_var =
+      nir_local_variable_create(impl, glsl_vec4_type(), "vps_pos");
+   nir_variable *vpi_var =
+      nir_local_variable_create(impl, glsl_uint_type(), "vps_vpi");
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
+   nir_store_var(&b, vpi_var, nir_imm_int(&b, 0), 1);
+   nir_store_var(&b, pos_var, nir_imm_vec4(&b, 0, 0, 0, 1), 0xf);
+
+   bool found_pos = false;
+   unsigned pos_base = 0;
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_store_output)
+            continue;
+         const nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+         b.cursor = nir_before_instr(instr);
+         if (sem.location == VARYING_SLOT_VIEWPORT) {
+            nir_def *v = nir_channel(&b, intr->src[0].ssa, 0);
+            nir_store_var(&b, vpi_var, nir_u2u32(&b, v), 1);
+         } else if (sem.location == VARYING_SLOT_POS) {
+            const unsigned c = nir_intrinsic_component(intr);
+            const unsigned mask = nir_intrinsic_write_mask(intr) << c;
+            nir_def *v = intr->src[0].ssa;
+            nir_def *full[4];
+            for (unsigned i = 0; i < 4; i++) {
+               full[i] = (i >= c && i < c + v->num_components)
+                            ? nir_channel(&b, v, i - c)
+                            : nir_undef(&b, 1, 32);
+            }
+            nir_store_var(&b, pos_var, nir_vec(&b, full, 4), mask);
+            pos_base = nir_intrinsic_base(intr);
+            nir_instr_remove(instr);
+            found_pos = true;
+         }
+      }
+   }
+   if (!found_pos) {
+      nir_progress(true, impl, nir_metadata_none);
+      return;
+   }
+
+   b.cursor = nir_after_impl(impl);
+   nir_def *pos = nir_load_var(&b, pos_var);
+   nir_def *vpi = nir_load_var(&b, vpi_var);
+   nir_def *sel = load_sysval(&b, graphics, 32, vs.vp_plus1);
+   nir_def *drop = nir_iand(&b, nir_ine_imm(&b, sel, 0),
+                            nir_ine(&b, vpi, nir_iadd_imm(&b, sel, -1)));
+   /* NDC (2, 2): outside the viewport and so outside its scissor. */
+   pos = nir_bcsel(&b, drop, nir_imm_vec4(&b, 2.0, 2.0, 0.5, 1.0), pos);
+   nir_store_output(&b, pos, nir_imm_int(&b, 0), .base = pos_base,
+                    .io_semantics.location = VARYING_SLOT_POS,
+                    .io_semantics.num_slots = 1,
+                    .src_type = nir_type_float32);
+   nir_progress(true, impl, nir_metadata_none);
+   NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+}
+
 /* LOCAL (Valkyrie, RP4-90): shaderCullDistance (PANVK_DEBUG=dxvk) without
  * culling hardware, after Asahi's agx_nir_lower_cull_distance.c. The last
  * pre-rasterization shader (HW VS, GS rasterization variant) keeps writing the
@@ -2579,6 +2652,10 @@ panvk_compile_shader(struct panvk_device *dev,
          /* LOCAL (Valkyrie, RP4-90): cull distances of the GS output. */
          if (variant - shader->variants == PANVK_GS_VARIANT_RAST &&
              PANVK_DEBUG(DXVK)) {
+            /* multiViewport, see panvk_lower_gs_viewport_select(). */
+            if (dev->vk.enabled_features.multiViewport &&
+                (nir->info.outputs_written & VARYING_BIT_VIEWPORT))
+               panvk_lower_gs_viewport_select(nir);
             panvk_split_clip_cull_io(nir);
             if (dev->vk.enabled_features.shaderCullDistance)
                panvk_lower_cull_dist_vs(nir);
