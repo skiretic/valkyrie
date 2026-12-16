@@ -1932,13 +1932,17 @@ panvk_nir_remap_outputs_to_layout(nir_shader *nir,
 
 #if PAN_ARCH == 9
 /* LOCAL (Valkyrie, RP4-90): shaderCullDistance (PANVK_DEBUG=dxvk) without
- * culling hardware, after Asahi's agx_nir_lower_cull_distance.c. The VS
- * writes, per cull distance, the indicator (distance < 0 ? 1.0 : 0.0) in the
- * CULL_DIST slots (padded to whole vec4s with 0.0). A primitive is culled
- * iff some indicator is 1 at all of its vertices, i.e. iff that interpolated
- * indicator is 1 with zero screen-space derivatives: the fragment shader
- * demotes exactly those fragments. Varyings the VS does not write read as
- * 0 (constant-zero descriptors), so nothing is culled for them. */
+ * culling hardware, after Asahi's agx_nir_lower_cull_distance.c. The last
+ * pre-rasterization shader (HW VS, GS rasterization variant) keeps writing the
+ * cull distances (the FS may read them) and also writes, per cull distance,
+ * the indicator (distance < 0 ? 1.0 : 0.0) in the BOUNDING_BOX0/1 slots
+ * (padded to whole vec4s with 0.0). A primitive is culled iff some indicator
+ * is 1 at all of its vertices, i.e. iff that interpolated indicator is
+ * exactly 1 with zero screen-space derivatives: the fragment shader demotes
+ * exactly those fragments. Slots the VS does not write read as 0 (constant
+ * zero descriptors), so nothing is culled for them. */
+#define PANVK_CULL_IND_SLOT VARYING_SLOT_BOUNDING_BOX0
+
 static bool
 lower_cull_dist_store(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
@@ -1950,10 +1954,20 @@ lower_cull_dist_store(nir_builder *b, nir_intrinsic_instr *intr, void *data)
        sem.location != VARYING_SLOT_CULL_DIST1)
       return false;
 
-   b->cursor = nir_before_instr(&intr->instr);
+   nir_src *off = nir_get_io_offset_src(intr);
+   assert(nir_src_is_const(*off));
+   const unsigned slot =
+      sem.location - VARYING_SLOT_CULL_DIST0 + nir_src_as_uint(*off);
+
+   b->cursor = nir_after_instr(&intr->instr);
    nir_def *v = intr->src[0].ssa;
-   nir_def *ind = nir_b2fN(b, nir_flt_imm(b, v, 0.0), v->bit_size);
-   nir_src_rewrite(&intr->src[0], ind);
+   nir_def *ind = nir_b2fN(b, nir_flt_imm(b, v, 0.0), 32);
+   nir_store_output(b, ind, nir_imm_int(b, 0),
+                    .component = nir_intrinsic_component(intr),
+                    .write_mask = nir_intrinsic_write_mask(intr),
+                    .src_type = nir_type_float32,
+                    .io_semantics.location = PANVK_CULL_IND_SLOT + slot,
+                    .io_semantics.num_slots = 1);
    return true;
 }
 
@@ -1964,19 +1978,53 @@ panvk_lower_cull_dist_vs(nir_shader *nir)
    if (!n)
       return;
 
-   NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_cull_dist_store,
-            nir_metadata_control_flow, NULL);
-
-   /* Pad the last slot to a full vec4 (the FS reads whole vec4s). */
+   /* Pad the indicator slots to full vec4s (the FS reads whole vec4s),
+    * before the real stores so these never override them. */
    nir_builder b =
       nir_builder_at(nir_before_impl(nir_shader_get_entrypoint(nir)));
-   for (unsigned c = n; c < align(n, 4); c++) {
+   for (unsigned c = 0; c < align(n, 4); c++) {
       nir_store_output(&b, nir_imm_float(&b, 0.0), nir_imm_int(&b, 0),
                        .component = c % 4, .src_type = nir_type_float32,
-                       .io_semantics.location =
-                          VARYING_SLOT_CULL_DIST0 + c / 4,
+                       .io_semantics.location = PANVK_CULL_IND_SLOT + c / 4,
                        .io_semantics.num_slots = 1);
    }
+
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_cull_dist_store,
+            nir_metadata_control_flow, NULL);
+   nir->info.outputs_written |=
+      BITFIELD64_RANGE(PANVK_CULL_IND_SLOT, DIV_ROUND_UP(n, 4));
+}
+
+static void
+panvk_lower_cull_dist_fs(nir_shader *nir, unsigned slot_mask)
+{
+   nir_builder b =
+      nir_builder_at(nir_before_impl(nir_shader_get_entrypoint(nir)));
+   nir_def *bary = nir_load_barycentric_pixel(&b, 32,
+                                              .interp_mode = INTERP_MODE_NONE);
+   nir_def *culled = nir_imm_false(&b);
+
+   for (unsigned s = 0; s < 2; s++) {
+      if (!(slot_mask & BITFIELD_BIT(s)))
+         continue;
+
+      nir_def *v = nir_load_interpolated_input(
+         &b, 4, 32, bary, nir_imm_int(&b, 0), .base = nir->num_inputs++,
+         .dest_type = nir_type_float32,
+         .io_semantics.location = PANVK_CULL_IND_SLOT + s,
+         .io_semantics.num_slots = 1);
+      nir_def *all_neg = nir_iand(
+         &b, nir_feq_imm(&b, v, 1.0),
+         nir_iand(&b, nir_feq_imm(&b, nir_ddx(&b, v), 0.0),
+                  nir_feq_imm(&b, nir_ddy(&b, v), 0.0)));
+      for (unsigned c = 0; c < 4; c++)
+         culled = nir_ior(&b, culled, nir_channel(&b, all_neg, c));
+      nir->info.inputs_read |= BITFIELD64_BIT(PANVK_CULL_IND_SLOT + s);
+   }
+
+   nir_demote_if(&b, culled);
+   nir->info.fs.uses_discard = true;
+   nir->info.fs.needs_coarse_quad_helper_invocations = true;
 }
 
 /* The FS reads gl_ClipDistance/gl_CullDistance as compact arrays: after
@@ -2009,39 +2057,8 @@ split_compact_fs_input(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    nir_src_rewrite(off, nir_imm_int(b, 0));
    return true;
 }
-
-static void
-panvk_lower_cull_dist_fs(nir_shader *nir, unsigned slot_mask)
-{
-   nir_builder b =
-      nir_builder_at(nir_before_impl(nir_shader_get_entrypoint(nir)));
-   nir_def *bary = nir_load_barycentric_pixel(&b, 32,
-                                              .interp_mode = INTERP_MODE_NONE);
-   nir_def *culled = nir_imm_false(&b);
-
-   for (unsigned s = 0; s < 2; s++) {
-      if (!(slot_mask & BITFIELD_BIT(s)))
-         continue;
-
-      nir_def *v = nir_load_interpolated_input(
-         &b, 4, 32, bary, nir_imm_int(&b, 0), .base = nir->num_inputs++,
-         .dest_type = nir_type_float32,
-         .io_semantics.location = VARYING_SLOT_CULL_DIST0 + s,
-         .io_semantics.num_slots = 1);
-      nir_def *all_neg = nir_iand(
-         &b, nir_feq_imm(&b, v, 1.0),
-         nir_iand(&b, nir_feq_imm(&b, nir_ddx(&b, v), 0.0),
-                  nir_feq_imm(&b, nir_ddy(&b, v), 0.0)));
-      for (unsigned c = 0; c < 4; c++)
-         culled = nir_ior(&b, culled, nir_channel(&b, all_neg, c));
-      nir->info.inputs_read |= BITFIELD64_BIT(VARYING_SLOT_CULL_DIST0 + s);
-   }
-
-   nir_demote_if(&b, culled);
-   nir->info.fs.uses_discard = true;
-   nir->info.fs.needs_coarse_quad_helper_invocations = true;
-}
 #endif
+
 
 static VkResult
 panvk_compile_shader(struct panvk_device *dev,
@@ -2176,7 +2193,8 @@ panvk_compile_shader(struct panvk_device *dev,
 #if PAN_ARCH == 9
          /* LOCAL (Valkyrie, RP4-90): cull distances, see
           * panvk_lower_cull_dist_vs(). */
-         if (PANVK_DEBUG(DXVK) && dev->vk.enabled_features.shaderCullDistance)
+         if (v == PANVK_VS_VARIANT_HW && PANVK_DEBUG(DXVK) &&
+             dev->vk.enabled_features.shaderCullDistance)
             panvk_lower_cull_dist_vs(nir);
 #endif
 
@@ -2331,6 +2349,13 @@ panvk_compile_shader(struct panvk_device *dev,
 
          variant->own_bin = true;
 
+#if PAN_ARCH == 9
+         /* LOCAL (Valkyrie, RP4-90): cull distances of the GS output. */
+         if (variant - shader->variants == PANVK_GS_VARIANT_RAST &&
+             PANVK_DEBUG(DXVK) && dev->vk.enabled_features.shaderCullDistance)
+            panvk_lower_cull_dist_vs(nir);
+#endif
+
          struct pan_varying_layout varying_layout;
          if (variant - shader->variants == PANVK_GS_VARIANT_RAST &&
              vs_varying_layout) {
@@ -2449,9 +2474,9 @@ panvk_compile_shader(struct panvk_device *dev,
          if (vs_varying_layout) {
             cull_slots =
                (pan_varying_layout_find_slot(vs_varying_layout,
-                                             VARYING_SLOT_CULL_DIST0) ? 1 : 0) |
+                                             PANVK_CULL_IND_SLOT) ? 1 : 0) |
                (pan_varying_layout_find_slot(vs_varying_layout,
-                                             VARYING_SLOT_CULL_DIST1) ? 2 : 0);
+                                             PANVK_CULL_IND_SLOT + 1) ? 2 : 0);
          }
          if (cull_slots)
             panvk_lower_cull_dist_fs(nir, cull_slots);
