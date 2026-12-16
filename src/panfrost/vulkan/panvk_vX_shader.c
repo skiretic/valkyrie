@@ -1963,6 +1963,7 @@ lower_cull_dist_store(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    nir_def *v = intr->src[0].ssa;
    nir_def *ind = nir_b2fN(b, nir_flt_imm(b, v, 0.0), 32);
    nir_store_output(b, ind, nir_imm_int(b, 0),
+                    .base = *(unsigned *)data + slot,
                     .component = nir_intrinsic_component(intr),
                     .write_mask = nir_intrinsic_write_mask(intr),
                     .src_type = nir_type_float32,
@@ -1980,17 +1981,20 @@ panvk_lower_cull_dist_vs(nir_shader *nir)
 
    /* Pad the indicator slots to full vec4s (the FS reads whole vec4s),
     * before the real stores so these never override them. */
+   unsigned ind_base = nir->num_outputs;
+   nir->num_outputs += 2;
    nir_builder b =
       nir_builder_at(nir_before_impl(nir_shader_get_entrypoint(nir)));
    for (unsigned c = 0; c < align(n, 4); c++) {
       nir_store_output(&b, nir_imm_float(&b, 0.0), nir_imm_int(&b, 0),
+                       .base = ind_base + c / 4,
                        .component = c % 4, .src_type = nir_type_float32,
                        .io_semantics.location = PANVK_CULL_IND_SLOT + c / 4,
                        .io_semantics.num_slots = 1);
    }
 
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_cull_dist_store,
-            nir_metadata_control_flow, NULL);
+            nir_metadata_control_flow, &ind_base);
    nir->info.outputs_written |=
       BITFIELD64_RANGE(PANVK_CULL_IND_SLOT, DIV_ROUND_UP(n, 4));
 }
@@ -2010,7 +2014,7 @@ panvk_lower_cull_dist_fs(nir_shader *nir, unsigned slot_mask)
 
       nir_def *v = nir_load_interpolated_input(
          &b, 4, 32, bary, nir_imm_int(&b, 0), .base = nir->num_inputs++,
-         .dest_type = nir_type_float32,
+         .component = 0, .dest_type = nir_type_float32,
          .io_semantics.location = PANVK_CULL_IND_SLOT + s,
          .io_semantics.num_slots = 1);
       nir_def *all_neg = nir_iand(
@@ -2027,35 +2031,136 @@ panvk_lower_cull_dist_fs(nir_shader *nir, unsigned slot_mask)
    nir->info.fs.needs_coarse_quad_helper_invocations = true;
 }
 
-/* The FS reads gl_ClipDistance/gl_CullDistance as compact arrays: after
- * nir_lower_io a read of element >= 4 is a two-slot load with a constant
- * offset, which pan_nir_lower_fs_inputs() does not take (num_slots == 1).
- * Fold the offset into the slot. */
+/* vk_nir merges gl_CullDistance into the gl_ClipDistance array (elements
+ * clip_distance_array_size.. of CLIP_DIST0/1). Split it back per component:
+ * clip elements stay in CLIP_DIST0/1, cull element i goes to CULL_DIST0/1
+ * (i / 4, i % 4), so the FS clip test sees only clip distances and the cull
+ * lowering finds its stores. Constant offsets are folded into the slot (a
+ * read of element >= 4 is otherwise a two-slot load, which
+ * pan_nir_lower_fs_inputs() does not take). VS stores, FS loads. */
 static bool
-split_compact_fs_input(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+split_clip_cull_io(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
-   if (intr->intrinsic != nir_intrinsic_load_input &&
-       intr->intrinsic != nir_intrinsic_load_interpolated_input)
+   const bool fs = b->shader->info.stage == MESA_SHADER_FRAGMENT;
+   const bool is_load = intr->intrinsic == nir_intrinsic_load_input ||
+                        intr->intrinsic == nir_intrinsic_load_interpolated_input;
+   if (fs ? !is_load : intr->intrinsic != nir_intrinsic_store_output)
       return false;
 
    nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
-   if (sem.num_slots == 1 ||
-       (sem.location != VARYING_SLOT_CLIP_DIST0 &&
-        sem.location != VARYING_SLOT_CULL_DIST0))
+   if (sem.location != VARYING_SLOT_CLIP_DIST0 &&
+       sem.location != VARYING_SLOT_CLIP_DIST1)
       return false;
 
    nir_src *off = nir_get_io_offset_src(intr);
    if (!nir_src_is_const(*off))
       return false;
 
-   const unsigned o = nir_src_as_uint(*off);
-   sem.location += o;
-   sem.num_slots = 1;
-   nir_intrinsic_set_io_semantics(intr, sem);
-   nir_intrinsic_set_base(intr, nir_intrinsic_base(intr) + o);
+   const unsigned clip_n = b->shader->info.clip_distance_array_size;
+   const unsigned first = (sem.location - VARYING_SLOT_CLIP_DIST0 +
+                           nir_src_as_uint(*off)) * 4 +
+                          nir_intrinsic_component(intr);
+   const unsigned n = is_load ? intr->def.num_components
+                              : intr->src[0].ssa->num_components;
+   const unsigned base = nir_intrinsic_base(intr) -
+                         (sem.location - VARYING_SLOT_CLIP_DIST0);
+   int *cull_base = data;
+
+   if (sem.num_slots == 1 && nir_src_as_uint(*off) == 0 &&
+       (first + n <= clip_n || first >= clip_n + 8))
+      return false;
+
    b->cursor = nir_before_instr(&intr->instr);
-   nir_src_rewrite(off, nir_imm_int(b, 0));
+   nir_def *chans[4] = {NULL};
+   for (unsigned c = 0; c < n; c++) {
+      if (!is_load && !(nir_intrinsic_write_mask(intr) & BITFIELD_BIT(c)))
+         continue;
+
+      const unsigned e = first + c;
+      nir_io_semantics s2 = sem;
+      unsigned comp;
+      if (e < clip_n) {
+         s2.location = VARYING_SLOT_CLIP_DIST0 + e / 4;
+         comp = e % 4;
+      } else {
+         s2.location = VARYING_SLOT_CULL_DIST0 + (e - clip_n) / 4;
+         comp = (e - clip_n) % 4;
+      }
+      s2.num_slots = 1;
+      unsigned slot_base;
+      if (s2.location >= VARYING_SLOT_CULL_DIST0) {
+         /* New slots: driver locations past the shader's own. */
+         if (*cull_base < 0) {
+            unsigned *num = fs ? &b->shader->num_inputs
+                               : &b->shader->num_outputs;
+            *cull_base = *num;
+            *num += 2;
+         }
+         slot_base = *cull_base + (s2.location - VARYING_SLOT_CULL_DIST0);
+      } else {
+         slot_base = base + (s2.location - VARYING_SLOT_CLIP_DIST0);
+      }
+
+      if (is_load) {
+         nir_intrinsic_instr *ld = nir_intrinsic_instr_create(
+            b->shader, intr->intrinsic);
+         ld->num_components = 1;
+         nir_def_init(&ld->instr, &ld->def, 1, intr->def.bit_size);
+         if (intr->intrinsic == nir_intrinsic_load_interpolated_input)
+            ld->src[0] = nir_src_for_ssa(intr->src[0].ssa);
+         ld->src[intr->intrinsic == nir_intrinsic_load_interpolated_input]
+            = nir_src_for_ssa(nir_imm_int(b, 0));
+         nir_intrinsic_set_base(ld, slot_base);
+         nir_intrinsic_set_component(ld, comp);
+         nir_intrinsic_set_dest_type(ld, nir_intrinsic_dest_type(intr));
+         nir_intrinsic_set_io_semantics(ld, s2);
+         nir_builder_instr_insert(b, &ld->instr);
+         chans[c] = &ld->def;
+      } else {
+         nir_store_output(b, nir_channel(b, intr->src[0].ssa, c),
+                          nir_imm_int(b, 0), .base = slot_base,
+                          .component = comp,
+                          .src_type = nir_intrinsic_src_type(intr),
+                          .io_semantics = s2);
+      }
+   }
+
+   if (is_load)
+      nir_def_replace(&intr->def, nir_vec(b, chans, n));
+   else
+      nir_instr_remove(&intr->instr);
    return true;
+}
+
+static void
+panvk_split_clip_cull_io(nir_shader *nir)
+{
+   int cull_base = -1;
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, split_clip_cull_io,
+            nir_metadata_control_flow, &cull_base);
+   if (nir->info.stage == MESA_SHADER_VERTEX) {
+      uint64_t w = 0;
+      nir_foreach_function_impl(impl, nir) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *i = nir_instr_as_intrinsic(instr);
+               if (i->intrinsic == nir_intrinsic_store_output)
+                  w |= BITFIELD64_BIT(nir_intrinsic_io_semantics(i).location);
+            }
+         }
+      }
+      const uint64_t cc = BITFIELD64_RANGE(VARYING_SLOT_CLIP_DIST0, 2) |
+                          BITFIELD64_RANGE(VARYING_SLOT_CULL_DIST0, 2);
+      nir->info.outputs_written = (nir->info.outputs_written & ~cc) | (w & cc);
+   } else {
+      nir->info.inputs_read |=
+         nir->info.cull_distance_array_size
+            ? BITFIELD64_RANGE(VARYING_SLOT_CULL_DIST0,
+                               DIV_ROUND_UP(nir->info.cull_distance_array_size, 4))
+            : 0;
+   }
 }
 #endif
 
@@ -2193,6 +2298,8 @@ panvk_compile_shader(struct panvk_device *dev,
 #if PAN_ARCH == 9
          /* LOCAL (Valkyrie, RP4-90): cull distances, see
           * panvk_lower_cull_dist_vs(). */
+         if (PANVK_DEBUG(DXVK))
+            panvk_split_clip_cull_io(nir);
          if (v == PANVK_VS_VARIANT_HW && PANVK_DEBUG(DXVK) &&
              dev->vk.enabled_features.shaderCullDistance)
             panvk_lower_cull_dist_vs(nir);
@@ -2352,8 +2459,11 @@ panvk_compile_shader(struct panvk_device *dev,
 #if PAN_ARCH == 9
          /* LOCAL (Valkyrie, RP4-90): cull distances of the GS output. */
          if (variant - shader->variants == PANVK_GS_VARIANT_RAST &&
-             PANVK_DEBUG(DXVK) && dev->vk.enabled_features.shaderCullDistance)
-            panvk_lower_cull_dist_vs(nir);
+             PANVK_DEBUG(DXVK)) {
+            panvk_split_clip_cull_io(nir);
+            if (dev->vk.enabled_features.shaderCullDistance)
+               panvk_lower_cull_dist_vs(nir);
+         }
 #endif
 
          struct pan_varying_layout varying_layout;
@@ -2453,8 +2563,7 @@ panvk_compile_shader(struct panvk_device *dev,
        * all eight through the link-time attribute descriptors, which give
        * 0 for clip distances the VS does not write (no discard). */
       if (PANVK_DEBUG(DXVK))
-         NIR_PASS(_, nir, nir_shader_intrinsics_pass, split_compact_fs_input,
-                  nir_metadata_control_flow, NULL);
+         panvk_split_clip_cull_io(nir);
 
       if (PANVK_DEBUG(DXVK) && dev->vk.enabled_features.shaderClipDistance) {
          unsigned clip_mask = 0xff;
