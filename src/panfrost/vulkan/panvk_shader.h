@@ -547,6 +547,8 @@ struct panvk_shader {
       uint8_t clip_n, cull_n;
       simple_mtx_t lock;
       struct panvk_shader *passthrough[MESA_PRIM_COUNT];
+      /* LOCAL (Valkyrie, RP4-90): polygon mode GS [line/point][cull_det]. */
+      struct panvk_shader *polymode[2][4];
    } xfb;
 
    struct panvk_shader_variant variants[];
@@ -748,5 +750,12 @@ VkResult panvk_per_arch(create_shader)(
  * (decomposed). Compiled on first use, owned by vs. NULL on error. */
 struct panvk_shader *panvk_per_arch(xfb_passthrough_gs)(
    struct panvk_device *dev, struct panvk_shader *vs, enum mesa_prim prim);
+
+/* LOCAL (Valkyrie, RP4-90): polygon mode LINE (1) / POINT (2) passthrough
+ * GS of vs for triangles, with face culling cull_det (bit 0: drop det > 0,
+ * bit 1: drop det < 0). Needs vs's SW variant. NULL on error. */
+struct panvk_shader *panvk_per_arch(polymode_passthrough_gs)(
+   struct panvk_device *dev, struct panvk_shader *vs, uint8_t polygon_mode,
+   uint8_t cull_det);
 
 #endif

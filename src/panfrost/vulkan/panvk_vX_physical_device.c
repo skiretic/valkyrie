@@ -351,7 +351,7 @@ panvk_per_arch(get_physical_device_features)(
       .drawIndirectFirstInstance = true,
       .depthClamp = true,
       .depthBiasClamp = true,
-      .fillModeNonSolid = panvk_dxvk_compat(), /* RP4-90: drawn filled */
+      .fillModeNonSolid = panvk_dxvk_compat(), /* RP4-90: polygon mode GS (no API GS) */
       .depthBounds = false,
       .wideLines = true,
       .largePoints = true,

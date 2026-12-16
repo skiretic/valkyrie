@@ -2217,6 +2217,36 @@ jm_xfb_bind_gs(struct panvk_cmd_buffer *cmdbuf, enum mesa_prim prim)
                                      VK_ERROR_OUT_OF_HOST_MEMORY);
          return VK_ERROR_OUT_OF_HOST_MEMORY;
       }
+   } else if (!gs && vs) {
+      /* LOCAL (Valkyrie, RP4-90): fillModeNonSolid, see
+       * panvk_per_arch(polymode_passthrough_gs)(). One compare for FILL. */
+      const struct vk_dynamic_graphics_state *dyn =
+         &cmdbuf->vk.dynamic_graphics_state;
+      if (unlikely(dyn->rs.polygon_mode != VK_POLYGON_MODE_FILL) &&
+          u_reduced_prim(prim) == MESA_PRIM_TRIANGLES &&
+          vs->variants[PANVK_VS_VARIANT_SW].bin_size) {
+         /* Front-facing is a > 0 (CCW) or a < 0 (CW), a = window-space
+          * area; a > 0 <=> (det < 0) != (viewport y flipped). So the sign
+          * of det of a front face is negative iff CCW == !flip. */
+         const bool flip = dyn->vp.viewport_count &&
+                           dyn->vp.viewports[0].height < 0;
+         const bool ccw =
+            dyn->rs.front_face == VK_FRONT_FACE_COUNTER_CLOCKWISE;
+         const bool front_neg = ccw != flip;
+         uint8_t cull_det = 0;
+         if (dyn->rs.cull_mode & VK_CULL_MODE_FRONT_BIT)
+            cull_det |= front_neg ? 2 : 1;
+         if (dyn->rs.cull_mode & VK_CULL_MODE_BACK_BIT)
+            cull_det |= front_neg ? 1 : 2;
+         gs = panvk_per_arch(polymode_passthrough_gs)(
+            dev, vs, dyn->rs.polygon_mode == VK_POLYGON_MODE_POINT ? 2 : 1,
+            cull_det);
+         if (!gs) {
+            vk_command_buffer_set_error(&cmdbuf->vk,
+                                        VK_ERROR_OUT_OF_HOST_MEMORY);
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+         }
+      }
    }
 
    if (gfx->gs.shader != gs) {

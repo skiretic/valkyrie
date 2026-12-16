@@ -91,6 +91,15 @@ struct poly_passthrough_gs_key {
    /* Decomposed primitive */
    enum mesa_prim prim;
 
+   /* LOCAL (Valkyrie, RP4-90): polygon mode emulation for triangles
+    * (fillModeNonSolid). 0 = fill, 1 = line (each triangle as a closed line
+    * strip), 2 = point (its 3 vertices), as VkPolygonMode. cull_det: bit 0
+    * drops triangles whose clip-space determinant det(x, y, w) is > 0, bit 1
+    * those with det < 0 (face culling, which the rasterizer no longer does
+    * once the triangle is lines or points). */
+   uint8_t polygon_mode;
+   uint8_t cull_det;
+
    /* Transform feedback info. Must use poly_passthrough_gs_key_size to get the
     * key size */
     nir_xfb_info xfb_info;

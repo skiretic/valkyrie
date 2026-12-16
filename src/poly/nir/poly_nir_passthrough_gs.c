@@ -21,7 +21,12 @@ poly_nir_passthrough_gs(nir_builder *b, const void *key_)
    assert(key->prim != MESA_PRIM_PATCHES && "tessellation consumes patches");
 
    enum mesa_prim out;
-   if (key->prim == MESA_PRIM_POINTS)
+   /* LOCAL (Valkyrie, RP4-90) */
+   const bool poly_mode = key->polygon_mode != 0;
+   assert(!poly_mode || key->prim == MESA_PRIM_TRIANGLES);
+   if (poly_mode)
+      out = key->polygon_mode == 2 ? MESA_PRIM_POINTS : MESA_PRIM_LINE_STRIP;
+   else if (key->prim == MESA_PRIM_POINTS)
       out = MESA_PRIM_POINTS;
    else if (u_reduced_prim(key->prim) == MESA_PRIM_LINES)
       out = MESA_PRIM_LINE_STRIP;
@@ -44,7 +49,8 @@ poly_nir_passthrough_gs(nir_builder *b, const void *key_)
    s->info.gs.input_primitive = key->prim;
    s->info.gs.output_primitive = out;
    s->info.gs.vertices_in = mesa_vertices_per_prim(key->prim);
-   s->info.gs.vertices_out = mesa_vertices_per_prim(out);
+   s->info.gs.vertices_out = poly_mode ? (key->polygon_mode == 2 ? 3 : 4)
+                                       : mesa_vertices_per_prim(out);
    s->info.gs.invocations = 1;
    s->info.gs.active_stream_mask = 1;
 
@@ -61,8 +67,46 @@ poly_nir_passthrough_gs(nir_builder *b, const void *key_)
    nir_def *zero = nir_imm_int(b, 0);
    nir_def *one = nir_imm_int(b, 1);
 
+   /* LOCAL (Valkyrie, RP4-90): face culling for polygon mode. The sign of
+    * det(x, y, w) of the clip-space positions is the winding of the
+    * projected triangle (homogeneous rasterization, valid without dividing
+    * by w); the driver maps cullMode/frontFace/viewport flip to signs. */
+   bool culled_if = false;
+   if (poly_mode && key->cull_det) {
+      nir_io_semantics psem = {.location = VARYING_SLOT_POS, .num_slots = 1};
+      nir_def *p[3];
+      for (unsigned v = 0; v < 3; v++) {
+         p[v] = nir_load_per_vertex_input(b, 4, 32, nir_imm_int(b, v), zero,
+                                          .io_semantics = psem,
+                                          .dest_type = nir_type_float32);
+      }
+#define PC(v, c) nir_channel(b, p[v], c)
+      nir_def *det = nir_fadd(
+         b,
+         nir_fsub(b,
+                  nir_fmul(b, PC(0, 0),
+                           nir_fsub(b, nir_fmul(b, PC(1, 1), PC(2, 3)),
+                                    nir_fmul(b, PC(2, 1), PC(1, 3)))),
+                  nir_fmul(b, PC(0, 1),
+                           nir_fsub(b, nir_fmul(b, PC(1, 0), PC(2, 3)),
+                                    nir_fmul(b, PC(2, 0), PC(1, 3))))),
+         nir_fmul(b, PC(0, 3),
+                  nir_fsub(b, nir_fmul(b, PC(1, 0), PC(2, 1)),
+                           nir_fmul(b, PC(2, 0), PC(1, 1)))));
+#undef PC
+      nir_def *cull = nir_imm_false(b);
+      if (key->cull_det & 1)
+         cull = nir_ior(b, cull, nir_flt(b, nir_imm_float(b, 0.0), det));
+      if (key->cull_det & 2)
+         cull = nir_ior(b, cull, nir_flt(b, det, nir_imm_float(b, 0.0)));
+      nir_push_if(b, nir_inot(b, cull));
+      culled_if = true;
+   }
+
    for (unsigned i = 0; i < s->info.gs.vertices_out; ++i) {
-      nir_def *vertex = nir_imm_int(b, start_vert + (i * step));
+      /* Line mode closes the strip: v0 v1 v2 v0. */
+      nir_def *vertex =
+         nir_imm_int(b, poly_mode ? (i % 3) : start_vert + (i * step));
 
       /* Copy inputs to outputs. */
       u_foreach_bit64(loc, outputs) {
@@ -111,4 +155,7 @@ poly_nir_passthrough_gs(nir_builder *b, const void *key_)
 
       nir_emit_vertex(b, 0);
    }
+
+   if (culled_if)
+      nir_pop_if(b, NULL);
 }

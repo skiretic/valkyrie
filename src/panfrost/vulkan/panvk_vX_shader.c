@@ -897,6 +897,17 @@ panvk_preprocess_nir(struct vk_physical_device *vk_pdev,
    pan_preprocess_nir(nir, PAN_ARCH);
 }
 
+/* LOCAL (Valkyrie, RP4-90): a VS of a pipeline that draws polygons as
+ * lines or points also gets the SW variant, for the polygon mode
+ * passthrough GS (fillModeNonSolid). */
+static bool
+panvk_vs_needs_polymode_gs(const struct vk_device *dev,
+                           const struct vk_graphics_pipeline_state *state)
+{
+   return dev->enabled_features.fillModeNonSolid && state && state->rs &&
+          state->rs->polygon_mode != VK_POLYGON_MODE_FILL;
+}
+
 static void
 panvk_hash_state(struct vk_physical_device *device,
                  const struct vk_graphics_pipeline_state *state,
@@ -921,6 +932,15 @@ panvk_hash_state(struct vk_physical_device *device,
 
       if (state->ial)
          _mesa_blake3_update(&blake3_ctx, state->ial, sizeof(*state->ial));
+
+      /* LOCAL (Valkyrie, RP4-90): only hashed when set, so other pipelines
+       * keep their hashes. */
+      if ((stages & VK_SHADER_STAGE_VERTEX_BIT) &&
+          enabled_features->fillModeNonSolid && state->rs &&
+          state->rs->polygon_mode != VK_POLYGON_MODE_FILL) {
+         const uint8_t polymode = state->rs->polygon_mode;
+         _mesa_blake3_update(&blake3_ctx, &polymode, sizeof(polymode));
+      }
    }
 
    _mesa_blake3_final(&blake3_ctx, blake3_out);
@@ -1826,6 +1846,13 @@ panvk_shader_destroy(struct vk_device *vk_dev, struct vk_shader *vk_shader,
          panvk_shader_destroy(vk_dev, &shader->xfb.passthrough[p]->vk,
                               &vk_dev->alloc);
    }
+   for (unsigned m = 0; m < 2; m++) {
+      for (unsigned c = 0; c < 4; c++) {
+         if (shader->xfb.polymode[m][c])
+            panvk_shader_destroy(vk_dev, &shader->xfb.polymode[m][c]->vk,
+                                 &vk_dev->alloc);
+      }
+   }
    free(shader->xfb.info);
 
    vk_shader_free(vk_dev, pAllocator, &shader->vk);
@@ -1922,6 +1949,13 @@ remap_output_to_layout(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 
    const unsigned comp = nir_intrinsic_component(intr);
    if (!slot || comp >= slot->ncomps) {
+      /* LOCAL (Valkyrie, RP4-90): a point size the layout has no slot for
+       * (libpoly's default for point output, e.g. the polygon-mode POINT
+       * passthrough GS) is dropped; the draw then uses the fixed size.
+       * Leaving PSIZ in outputs_written makes the compiler look for the
+       * removed write (NULL dereference in bi_compile_variant). */
+      if (sem.location == VARYING_SLOT_PSIZ)
+         b->shader->info.outputs_written &= ~VARYING_BIT_PSIZ;
       nir_instr_remove(&intr->instr);
       return true;
    }
@@ -2296,9 +2330,11 @@ panvk_compile_shader(struct panvk_device *dev,
          memcpy(shader->xfb.info, info->nir->xfb_info, sz);
          for (unsigned i = 0; i < 4; i++)
             shader->xfb.stride[i] = info->nir->info.xfb_stride[i];
-         shader->xfb.clip_n = info->nir->info.clip_distance_array_size;
-         shader->xfb.cull_n = info->nir->info.cull_distance_array_size;
       }
+      /* LOCAL (Valkyrie, RP4-90): every passthrough GS (XFB, polygon mode)
+       * copies the merged clip/cull array with these sizes. */
+      shader->xfb.clip_n = info->nir->info.clip_distance_array_size;
+      shader->xfb.cull_n = info->nir->info.cull_distance_array_size;
 
       /* Transform feedback is layered on top of geometry shaders. If there
        * is not a geometry shader in the pipeline, we will compile a geometry
@@ -2312,7 +2348,8 @@ panvk_compile_shader(struct panvk_device *dev,
        */
       const bool needs_compute_vs =
          (next_stage_mask & (VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT |
-                             VK_SHADER_STAGE_GEOMETRY_BIT));
+                             VK_SHADER_STAGE_GEOMETRY_BIT)) ||
+         panvk_vs_needs_polymode_gs(&dev->vk, state);
 
       panvk_lower_nir(dev, info->nir, info->set_layout_count,
                       info->set_layouts, info->robustness,
@@ -2904,19 +2941,20 @@ panvk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
 /* LOCAL (Valkyrie, RP4-71): transform feedback without an application GS =
  * libpoly's passthrough GS (as Honeykrisp's hk_handle_passthrough_gs()),
  * whose rasterization variant writes the VS's hardware varying layout. */
-struct panvk_shader *
-panvk_per_arch(xfb_passthrough_gs)(struct panvk_device *dev,
-                                   struct panvk_shader *vs, enum mesa_prim prim)
+/* Builds a passthrough GS for vs into *slot (under vs->xfb.lock). xfb: carry
+ * the VS's transform feedback; polygon_mode/cull_det: see
+ * poly_passthrough_gs_key. */
+static struct panvk_shader *
+panvk_build_passthrough_gs(struct panvk_device *dev, struct panvk_shader *vs,
+                           enum mesa_prim prim, bool xfb, uint8_t polygon_mode,
+                           uint8_t cull_det, struct panvk_shader **slot)
 {
-   assert(vs->vk.stage == MESA_SHADER_VERTEX && vs->xfb.info);
-   assert(prim < ARRAY_SIZE(vs->xfb.passthrough));
-
-   struct panvk_shader *gs = p_atomic_read(&vs->xfb.passthrough[prim]);
+   struct panvk_shader *gs = p_atomic_read(slot);
    if (gs)
       return gs;
 
    simple_mtx_lock(&vs->xfb.lock);
-   gs = vs->xfb.passthrough[prim];
+   gs = *slot;
    if (gs) {
       simple_mtx_unlock(&vs->xfb.lock);
       return gs;
@@ -2924,7 +2962,7 @@ panvk_per_arch(xfb_passthrough_gs)(struct panvk_device *dev,
 
    const struct panvk_shader_variant *sw = &vs->variants[PANVK_VS_VARIANT_SW];
    const struct panvk_shader_variant *hw = &vs->variants[PANVK_VS_VARIANT_HW];
-   const uint16_t xfb_outputs = vs->xfb.info->output_count;
+   const uint16_t xfb_outputs = xfb ? vs->xfb.info->output_count : 0;
    const size_t key_size = poly_passthrough_gs_key_size(xfb_outputs);
    struct poly_passthrough_gs_key *key = calloc(1, key_size);
    if (!key) {
@@ -2933,6 +2971,8 @@ panvk_per_arch(xfb_passthrough_gs)(struct panvk_device *dev,
    }
 
    key->prim = prim;
+   key->polygon_mode = polygon_mode;
+   key->cull_det = cull_det;
    key->outputs = sw->info.outputs_written;
    for (uint32_t i = 0; i < NUM_TOTAL_VARYING_SLOTS; i++) {
       unsigned num_comps = 0;
@@ -2955,14 +2995,19 @@ panvk_per_arch(xfb_passthrough_gs)(struct panvk_device *dev,
     * clip/cull array with these sizes; 0 made it copy 2^32 - 4 components. */
    key->clip_distance_array_size = vs->xfb.clip_n;
    key->cull_distance_array_size = vs->xfb.cull_n;
-   typed_memcpy(key->xfb_stride, vs->xfb.stride, ARRAY_SIZE(key->xfb_stride));
-   memcpy(&key->xfb_info, vs->xfb.info, nir_xfb_info_size(xfb_outputs));
+   if (xfb) {
+      typed_memcpy(key->xfb_stride, vs->xfb.stride,
+                   ARRAY_SIZE(key->xfb_stride));
+      memcpy(&key->xfb_info, vs->xfb.info, nir_xfb_info_size(xfb_outputs));
+   }
 
    const nir_shader_compiler_options *options =
       pan_get_nir_shader_compiler_options(PAN_ARCH, MESA_SHADER_GEOMETRY,
                                           false);
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_GEOMETRY,
-                                                  options, "xfb passthrough");
+                                                  options,
+                                                  polygon_mode ? "polygon mode passthrough"
+                                                               : "xfb passthrough");
    /* Stands in for an application GS: compile it like one (Kraid choice,
     * IDVS point size handling, debug dumps). */
    b.shader->info.internal = false;
@@ -2995,11 +3040,36 @@ panvk_per_arch(xfb_passthrough_gs)(struct panvk_device *dev,
 
    if (result == VK_SUCCESS) {
       gs = container_of(out, struct panvk_shader, vk);
-      p_atomic_set(&vs->xfb.passthrough[prim], gs);
+      p_atomic_set(slot, gs);
    }
 
    simple_mtx_unlock(&vs->xfb.lock);
    return gs;
+}
+
+struct panvk_shader *
+panvk_per_arch(xfb_passthrough_gs)(struct panvk_device *dev,
+                                   struct panvk_shader *vs, enum mesa_prim prim)
+{
+   assert(vs->vk.stage == MESA_SHADER_VERTEX && vs->xfb.info);
+   assert(prim < ARRAY_SIZE(vs->xfb.passthrough));
+   return panvk_build_passthrough_gs(dev, vs, prim, true, 0, 0,
+                                     &vs->xfb.passthrough[prim]);
+}
+
+/* LOCAL (Valkyrie, RP4-90): fillModeNonSolid. Triangles drawn as lines
+ * (polygon_mode 1) or points (2) through a passthrough GS that also does the
+ * face culling (cull_det, see poly_passthrough_gs_key). Needs the SW VS. */
+struct panvk_shader *
+panvk_per_arch(polymode_passthrough_gs)(struct panvk_device *dev,
+                                        struct panvk_shader *vs,
+                                        uint8_t polygon_mode, uint8_t cull_det)
+{
+   assert(vs->vk.stage == MESA_SHADER_VERTEX);
+   assert(polygon_mode >= 1 && polygon_mode <= 2 && cull_det < 4);
+   return panvk_build_passthrough_gs(
+      dev, vs, MESA_PRIM_TRIANGLES, false, polygon_mode, cull_det,
+      &vs->xfb.polymode[polygon_mode - 1][cull_det]);
 }
 
 static VkResult
@@ -3192,14 +3262,15 @@ panvk_deserialize_shader(struct vk_device *vk_dev, struct blob_reader *blob,
    /* LOCAL (Valkyrie, RP4-71) */
    if (shader->vk.stage == MESA_SHADER_VERTEX) {
       uint32_t n = blob_read_uint32(blob);
+      /* LOCAL (Valkyrie, RP4-90): sizes for any passthrough GS. */
+      shader->xfb.clip_n = blob_read_uint8(blob);
+      shader->xfb.cull_n = blob_read_uint8(blob);
       if (n) {
          if (n > NIR_MAX_XFB_BUFFERS * 128) {
             panvk_shader_destroy(vk_dev, &shader->vk, pAllocator);
             return vk_error(device, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
          }
          blob_copy_bytes(blob, shader->xfb.stride, sizeof(shader->xfb.stride));
-         shader->xfb.clip_n = blob_read_uint8(blob);
-         shader->xfb.cull_n = blob_read_uint8(blob);
          shader->xfb.info = malloc(nir_xfb_info_size(n));
          if (!shader->xfb.info) {
             panvk_shader_destroy(vk_dev, &shader->vk, pAllocator);
@@ -3330,10 +3401,10 @@ panvk_shader_serialize(struct vk_device *vk_dev,
    if (shader->vk.stage == MESA_SHADER_VERTEX) {
       uint32_t n = shader->xfb.info ? shader->xfb.info->output_count : 0;
       blob_write_uint32(blob, n);
+      blob_write_uint8(blob, shader->xfb.clip_n);
+      blob_write_uint8(blob, shader->xfb.cull_n);
       if (n) {
          blob_write_bytes(blob, shader->xfb.stride, sizeof(shader->xfb.stride));
-         blob_write_uint8(blob, shader->xfb.clip_n);
-         blob_write_uint8(blob, shader->xfb.cull_n);
          blob_write_bytes(blob, shader->xfb.info, nir_xfb_info_size(n));
       }
    }
