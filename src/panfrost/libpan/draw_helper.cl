@@ -661,8 +661,11 @@ panlib_jm_cs_stats(global uint32_t *cs_invocations, constant uint32_t *grid,
       if (mode__2 == POLY_TESS_MODE_WITH_COUNTS && !p->index_buffer)          \
          return;                                                              \
       for (uint patch = cl_global_id.x; patch < p->nr_patches;               \
-           patch += stride)                                                    \
+           patch += stride) {                                                  \
+         if (mode__2 == POLY_TESS_MODE_COUNT && p->point_counts)              \
+            p->point_counts[patch] = 0;                                        \
          fn(p, patch, mode__2);                                                \
+      }                                                                        \
    }
 
 PANLIB_TESS_KERNEL(isoline, poly_tess_isoline_process)
@@ -776,7 +779,7 @@ panlib_jm_tess_setup_indirect(global struct poly_tess_params *p,
    ulong per_patch_B = unrolled * 4;
    ulong vb_B =
       (ulong)poly_tcs_in_size(1, vp->outputs) * count * instance_count;
-   ulong alloc = tcs_B + 16 + 2 * (per_patch_B + 16) + vb_B + 16;
+   ulong alloc = tcs_B + 16 + 3 * (per_patch_B + 16) + vb_B + 16;
 
    uint offs = 0;
    bool ok = unrolled > 0 && unrolled < (1u << 19) &&
@@ -791,11 +794,13 @@ panlib_jm_tess_setup_indirect(global struct poly_tess_params *p,
 
    uintptr_t blob = ((uintptr_t)p->heap->base) + offs;
    p->tcs_buffer = (global float *)blob;
-   blob = align(blob + tcs_B, 16);
+   blob = align64(blob + tcs_B, 16);
    p->coord_allocs = (global uint *)blob;
-   blob = align(blob + per_patch_B, 16);
+   blob = align64(blob + per_patch_B, 16);
    p->counts = (global uint32_t *)blob;
-   blob = align(blob + per_patch_B, 16);
+   blob = align64(blob + per_patch_B, 16);
+   p->point_counts = (global uint32_t *)blob;
+   blob = align64(blob + per_patch_B, 16);
    vp->output_buffer = blob;
 
    p->patches_per_instance = in_patches;

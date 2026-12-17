@@ -202,7 +202,7 @@ poly_heap_alloc_points(constant struct poly_tess_params *p, uint patch,
     * the prefix sum (index_buffer 0, the kernel returns early). */
    uint32_t total = p->counts[p->nr_patches - 1];
    uint32_t first = patch ? p->counts[patch - 1] : 0;
-   uintptr_t points = align((uintptr_t)(p->index_buffer + total), 16) +
+   uintptr_t points = align64((uintptr_t)(p->index_buffer + total), 16) +
                       (uintptr_t)first * elsize_B;
    uint32_t alloc_B = (uint32_t)(points - (uintptr_t)p->heap->base);
 #else
@@ -211,6 +211,10 @@ poly_heap_alloc_points(constant struct poly_tess_params *p, uint patch,
    uint32_t alloc_el = alloc_B / elsize_B;
 
    p->coord_allocs[patch] = alloc_el;
+#ifdef POLY_TESS_PREALLOC_POINTS
+   if (p->point_counts)
+      p->point_counts[patch] = count;
+#endif
    return (global struct poly_tess_point *)(((uintptr_t)p->heap->base) +
                                             alloc_B);
 }

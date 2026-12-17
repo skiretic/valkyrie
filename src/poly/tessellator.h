@@ -100,6 +100,12 @@ struct poly_tess_params {
     * dynamically in the TES.
     */
    uint32_t ccw;
+
+   /* LOCAL (Valkyrie, RP4-93): if not 0, the tessellator writes the number of
+    * points of each patch here, which the TES run as a hardware vertex
+    * shader uses to tell real points from the vertex IDs IDVS shades past
+    * them (groups of 4). */
+   DEVICE(uint32_t) point_counts;
 } PACKED;
-static_assert(sizeof(struct poly_tess_params) == 34 * 4,
-              "struct poly_tess_params must be 34 words");
+static_assert(sizeof(struct poly_tess_params) == 36 * 4,
+              "struct poly_tess_params must be 36 words");
