@@ -32,6 +32,8 @@
 #include "nir_conversion_builder.h"
 #include "nir_deref.h"
 #include "poly/nir/poly_nir.h"
+#include "poly/geometry.h"
+#include "poly/tessellator.h"
 
 #include "shader_enums.h"
 #include "vk_graphics_state.h"
@@ -2789,6 +2791,70 @@ panvk_tcs_widen_barrier(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    return true;
 }
 
+/* The TES as the IDVS vertex shader runs for vertex IDs past the points of
+ * a patch too (IDVS shades groups of 4 IDs): a TES with side effects (or
+ * loops, whose bounds may come from garbage) only runs its body for real
+ * points: vertex ID = patch * POLY_TES_PATCH_ID_STRIDE + point, point below
+ * the patch's point count (poly_tess_params::point_counts). */
+static bool
+panvk_lower_tes_point_guard(nir_shader *nir)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+
+   if (!panvk_nir_has_loop(impl) && !nir->info.writes_memory)
+      return nir_no_progress(impl);
+
+   nir_cf_list body;
+   nir_cf_list_extract(&body, &impl->body);
+
+   nir_builder b = nir_builder_at(nir_after_impl(impl));
+   nir_def *p = nir_load_tess_param_buffer_poly(&b);
+   nir_def *vid = nir_load_vertex_id(&b);
+   nir_def *patch = nir_udiv_imm(&b, vid, POLY_TES_PATCH_ID_STRIDE);
+   nir_def *point = nir_umod_imm(&b, vid, POLY_TES_PATCH_ID_STRIDE);
+   nir_def *nr = nir_load_global_constant(
+      &b, 1, 32,
+      nir_iadd_imm(&b, p, offsetof(struct poly_tess_params, nr_patches)),
+      .align_mul = 4);
+   nir_def *counts = nir_load_global_constant(
+      &b, 1, 64,
+      nir_iadd_imm(&b, p, offsetof(struct poly_tess_params, point_counts)),
+      .align_mul = 4);
+   nir_if *range_if = nir_push_if(&b, nir_ult(&b, patch, nr));
+   nir_def *n = nir_load_global(
+      &b, 1, 32,
+      nir_iadd(&b, counts, nir_u2u64(&b, nir_imul_imm(&b, patch, 4))),
+      .align_mul = 4);
+   nir_def *point_ok = nir_ult(&b, point, n);
+   nir_pop_if(&b, range_if);
+   nir_def *alive = nir_if_phi(&b, point_ok, nir_imm_false(&b));
+
+   nir_if *nif = nir_push_if(&b, alive);
+   nir_cf_reinsert(&body, b.cursor);
+   b.cursor = nir_after_cf_list(&nif->then_list);
+   nir_pop_if(&b, nif);
+
+   nir_progress(true, impl, nir_metadata_none);
+   nir_shader_gather_info(nir, impl);
+   return true;
+}
+
+/* The TES SW variant (compute, before a GS) runs once per index of the
+ * tessellator's index buffer: its vertex ID (patch * POLY_TES_PATCH_ID_STRIDE
+ * + point) is pulled from that index buffer, as for a SW VS. */
+static bool
+panvk_lower_tes_sw_vertex_id(nir_builder *b, nir_intrinsic_instr *intr,
+                             void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_vertex_id)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *id = nir_channel(b, nir_load_global_invocation_id(b, 32), 0);
+   nir_def_replace(&intr->def, poly_nir_load_vertex_id(b, id));
+   return true;
+}
+
 static void
 panvk_record_tess_info(struct panvk_shader *shader, const nir_shader *nir)
 {
@@ -3281,6 +3347,9 @@ panvk_compile_shader(struct panvk_device *dev,
                nir->info.next_stage = MESA_SHADER_GEOMETRY;
             NIR_PASS(_, nir, poly_nir_lower_tes, false);
             NIR_PASS(_, nir, poly_nir_lower_vs_before_gs);
+            NIR_PASS(_, nir, nir_shader_intrinsics_pass,
+                     panvk_lower_tes_sw_vertex_id, nir_metadata_control_flow,
+                     NULL);
          }
 
          struct pan_varying_layout varying_layout;
@@ -3289,8 +3358,7 @@ panvk_compile_shader(struct panvk_device *dev,
                                         false);
             pan_build_varying_layout_compact(&varying_layout, nir, PAN_ARCH);
             variant_inputs.varying_layout = &varying_layout;
-            /* No vertex attributes: "robust". */
-            NIR_PASS(_, nir, panvk_lower_vs_vertex_guard, true);
+            NIR_PASS(_, nir, panvk_lower_tes_point_guard);
          } else {
             NIR_PASS(_, nir, poly_nir_lower_sysvals);
             panvk_nir_make_compute_shader(nir);

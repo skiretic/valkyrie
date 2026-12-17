@@ -4965,9 +4965,23 @@ jm_draw_tess(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
       if (!u)
          return;
       if (u >= JM_TESS_MAX_PATCHES) {
-         mesa_logw_once("panvk/v9: tessellation draw of %" PRIu64
-                        " patches skipped (max %u)",
-                        u, JM_TESS_MAX_PATCHES - 1);
+         /* The TES vertex ID is patch * POLY_TES_PATCH_ID_STRIDE + point
+          * (32-bit): split the instances into draws of fewer patches. */
+         const uint32_t per_draw =
+            (JM_TESS_MAX_PATCHES - 1) / MAX2(in_patches, 1);
+         if (!per_draw) {
+            mesa_logw_once("panvk/v9: tessellation draw of %u patches per "
+                           "instance skipped (max %u)",
+                           in_patches, JM_TESS_MAX_PATCHES - 1);
+            return;
+         }
+         for (uint32_t i = 0; i < draw->info.instance.count; i += per_draw) {
+            struct panvk_draw_data part = *draw;
+            part.info.instance.base = draw->info.instance.base + i;
+            part.info.instance.count =
+               MIN2(per_draw, draw->info.instance.count - i);
+            jm_draw_tess(cmdbuf, &part);
+         }
          return;
       }
       unrolled = u;
@@ -5059,12 +5073,13 @@ jm_draw_tess(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
       struct pan_ptr tcs_out =
          panvk_cmd_alloc_dev_mem(cmdbuf, desc, MAX2(tcs_B, 16), 16);
       struct pan_ptr per_patch =
-         panvk_cmd_alloc_dev_mem(cmdbuf, desc, (uint64_t)unrolled * 8, 16);
+         panvk_cmd_alloc_dev_mem(cmdbuf, desc, (uint64_t)unrolled * 12, 16);
       if (!tcs_out.gpu || !per_patch.gpu)
          return;
       tp->tcs_buffer = tcs_out.gpu;
       tp->coord_allocs = per_patch.gpu;
       tp->counts = per_patch.gpu + (uint64_t)unrolled * 4;
+      tp->point_counts = per_patch.gpu + (uint64_t)unrolled * 8;
       tp->patches_per_instance = in_patches;
       tp->nr_patches = unrolled;
    }
