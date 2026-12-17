@@ -61,6 +61,11 @@ void valk_placed_check(const void *host, uint64_t size, uint64_t dev_va);
 void valk_host_map_note(const void *host, uint64_t size, uint64_t dev_va,
                         const char *label);
 
+void valk_host_map_drop(const void *host);
+
+/* Check every live driver BO CPU mapping is still a /dev/dri mapping. */
+unsigned valk_mapcheck(const char *why);
+
 void valk_snap_hexdump(const char *tag, uint64_t va, const void *p, size_t len);
 
 #endif

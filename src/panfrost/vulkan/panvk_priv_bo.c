@@ -152,6 +152,8 @@ panvk_priv_bo_destroy(struct panvk_priv_bo *priv_bo)
 {
    valk_ev_log(VEV_BO_FREE, priv_bo->addr.dev, pan_kmod_bo_size(priv_bo->bo),
                priv_bo, 0, NULL);
+   if (PANVK_DEBUG(SYNC))
+      valk_host_map_drop(priv_bo->addr.host);
    struct panvk_device *dev = priv_bo->dev;
 
    panvk_device_untrack_bo(dev, priv_bo->bo);

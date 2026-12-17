@@ -13,6 +13,8 @@
 #include "genxml/decode.h"
 #include "util/rb_tree.h"
 #include "util/u_atomic.h"
+#include "util/simple_mtx.h"
+#include "util/macros.h"
 
 struct valk_ev {
    uint64_t seq;
@@ -239,11 +241,95 @@ valk_snap_hexdump(const char *tag, uint64_t va, const void *p, size_t len)
 
 static uint64_t valk_low_maps, valk_all_maps;
 
+/* Live driver BO CPU mappings. */
+#define VALK_REG_MAX 32768
+static struct {
+   uintptr_t host;
+   uint64_t size, dev_va;
+   const char *label;
+} valk_reg[VALK_REG_MAX];
+static unsigned valk_reg_n;
+static simple_mtx_t valk_reg_lock = SIMPLE_MTX_INITIALIZER;
+
+void
+valk_host_map_drop(const void *host)
+{
+   if (!host)
+      return;
+   simple_mtx_lock(&valk_reg_lock);
+   for (unsigned i = 0; i < valk_reg_n; i++) {
+      if (valk_reg[i].host == (uintptr_t)host) {
+         valk_reg[i] = valk_reg[--valk_reg_n];
+         break;
+      }
+   }
+   simple_mtx_unlock(&valk_reg_lock);
+}
+
+struct valk_maprange {
+   unsigned long a, b;
+   bool drm;
+   char desc[96];
+};
+
+/* Check every live driver BO CPU mapping against /proc/self/maps: each must
+ * still be a /dev/dri mapping. Returns the number replaced. */
+unsigned
+valk_mapcheck(const char *why)
+{
+   static struct valk_maprange r[16384];
+   unsigned nr = 0, bad = 0;
+   char line[512];
+   FILE *f = fopen("/proc/self/maps", "r");
+   if (!f)
+      return 0;
+   while (nr < ARRAY_SIZE(r) && fgets(line, sizeof(line), f)) {
+      if (sscanf(line, "%lx-%lx", &r[nr].a, &r[nr].b) != 2)
+         continue;
+      r[nr].drm = strstr(line, "/dev/dri") != NULL;
+      line[strcspn(line, "\n")] = 0;
+      snprintf(r[nr].desc, sizeof(r[nr].desc), "%s", line);
+      nr++;
+   }
+   fclose(f);
+
+   simple_mtx_lock(&valk_reg_lock);
+   for (unsigned i = 0; i < valk_reg_n; i++) {
+      uintptr_t h = valk_reg[i].host, e = h + valk_reg[i].size;
+      for (unsigned j = 0; j < nr; j++) {
+         if (r[j].b <= h || r[j].a >= e || r[j].drm)
+            continue;
+         if (bad++ < 16)
+            fprintf(stderr, "valk-mapcheck: %s: BO 0x%" PRIx64 " (%s) host 0x%lx+0x%" PRIx64
+                    "%s is no longer a DRM mapping: %s\n", why, valk_reg[i].dev_va,
+                    valk_reg[i].label ? valk_reg[i].label : "", (unsigned long)h,
+                    valk_reg[i].size, h < (1ull << 32) ? " <4G" : "", r[j].desc);
+      }
+   }
+   simple_mtx_unlock(&valk_reg_lock);
+   if (bad)
+      fprintf(stderr, "valk-mapcheck: CLOBBER %s: %u replaced range(s) over live driver BO mappings\n",
+              why, bad);
+   fflush(stderr);
+   return bad;
+}
+
 void
 valk_host_map_note(const void *host, uint64_t size, uint64_t dev_va,
                    const char *label)
 {
    uint64_t all = p_atomic_inc_return(&valk_all_maps);
+   if (host) {
+      simple_mtx_lock(&valk_reg_lock);
+      if (valk_reg_n < VALK_REG_MAX) {
+         valk_reg[valk_reg_n].host = (uintptr_t)host;
+         valk_reg[valk_reg_n].size = size;
+         valk_reg[valk_reg_n].dev_va = dev_va;
+         valk_reg[valk_reg_n].label = label;
+         valk_reg_n++;
+      }
+      simple_mtx_unlock(&valk_reg_lock);
+   }
    if (!host || (uintptr_t)host >= (1ull << 32))
       return;
    uint64_t n = p_atomic_inc_return(&valk_low_maps);
@@ -275,6 +361,19 @@ valk_placed_check(const void *host, uint64_t size, uint64_t dev_va)
                  (unsigned long)hi, hi <= (1ull << 32) ? " <4G" : " >=4G", dev_va, line);
    }
    fclose(f);
+
+   simple_mtx_lock(&valk_reg_lock);
+   for (unsigned i = 0; i < valk_reg_n; i++) {
+      if (valk_reg[i].host < hi && lo < valk_reg[i].host + valk_reg[i].size)
+         fprintf(stderr, "valk-placed: CLOBBER target 0x%lx-0x%lx covers live driver BO 0x%"
+                 PRIx64 " (%s) host 0x%lx+0x%" PRIx64 "\n", (unsigned long)lo,
+                 (unsigned long)hi, valk_reg[i].dev_va,
+                 valk_reg[i].label ? valk_reg[i].label : "",
+                 (unsigned long)valk_reg[i].host, valk_reg[i].size);
+   }
+   simple_mtx_unlock(&valk_reg_lock);
+   valk_mapcheck("before placed map");
+
    if (drm)
       fprintf(stderr, "valk-placed: CLOBBER %u DRM mapping(s) replaced by a placed map "
               "of mem 0x%" PRIx64 " at %p+0x%" PRIx64 "\n", drm, dev_va, host, size);

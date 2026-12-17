@@ -172,6 +172,9 @@ valk_snap_take(struct panvk_device *dev, struct panvk_cmd_buffer *cmdbuf,
 
    valk_ev_log(VEV_SUBMIT, jc, 0, cmdbuf ? (void *)&cmdbuf->desc_pool : NULL,
                is_frag, NULL);
+   static unsigned valk_submits;
+   if (!(p_atomic_inc_return(&valk_submits) % 64))
+      valk_mapcheck("periodic");
    if (!ss)
       return NULL;
 
@@ -373,6 +376,7 @@ panvk_sync_decode_fault(struct panvk_device *dev, const struct panvk_batch *batc
             valk_ev_report(va, 128);
             valk_ev_report(va & ~0xfffull, 0x1000);
          }
+         valk_mapcheck("at fault");
          if (batch->vtc_jc.first_job)
             pandecode_jc(ctx, batch->vtc_jc.first_job, gpu_id);
          if (batch->frag_jc.first_job)
