@@ -769,7 +769,8 @@ panlib_jm_tess_setup_indirect(global struct poly_tess_params *p,
                               global struct libpan_draw_helper_attrib_info *attrib_infos,
                               uint32_t attribs_mask,
                               uint32_t in_index_size_B,
-                              uint32_t in_index_buffer_range_el)
+                              uint32_t in_index_buffer_range_el,
+                              uint32_t tcs_patches_per_wg)
 {
    uint count = draw[0], instance_count = draw[1];
    uint in_patches = count / p->input_patch_size;
@@ -819,7 +820,7 @@ panlib_jm_tess_setup_indirect(global struct poly_tess_params *p,
    vp->grid[0] = count;
    vp->grid[1] = instance_count;
    vp->grid[2] = 1;
-   tcs_grid[0] = in_patches;
+   tcs_grid[0] = DIV_ROUND_UP(in_patches, tcs_patches_per_wg);
    tcs_grid[1] = instance_count;
    tcs_grid[2] = 1;
 

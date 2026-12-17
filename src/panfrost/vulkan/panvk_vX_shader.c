@@ -2855,6 +2855,82 @@ panvk_lower_tes_sw_vertex_id(nir_builder *b, nir_intrinsic_instr *intr,
    return true;
 }
 
+/* A TCS patch is output_patch_size invocations (often 3 or 4): one patch per
+ * workgroup leaves most of a 16-wide G77 warp idle and cannot merge
+ * workgroups (barriers). Pack patches_per_wg patches into one workgroup:
+ * patch = workgroup.x * patches_per_wg + local.x / output_patch_size,
+ * invocation = local.x % output_patch_size. The lanes past the last patch of
+ * an instance redo the last patch (same outputs, same values), so this is
+ * only done for a TCS without other memory writes. */
+struct panvk_tcs_pack {
+   unsigned ops, k;
+};
+
+static bool
+panvk_tcs_pack_ids(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   const struct panvk_tcs_pack *pk = data;
+
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_workgroup_id: {
+      b->cursor = nir_after_instr(&intr->instr);
+      nir_def *wg = &intr->def;
+      nir_def *local = nir_channel(b, nir_load_local_invocation_id(b), 0);
+      nir_def *patch = nir_iadd(b, nir_imul_imm(b, nir_channel(b, wg, 0), pk->k),
+                                nir_udiv_imm(b, local, pk->ops));
+      nir_def *ppi = nir_load_global_constant(
+         b, 1, 32,
+         nir_iadd_imm(b, nir_load_tess_param_buffer_poly(b),
+                      offsetof(struct poly_tess_params,
+                               patches_per_instance)),
+         .align_mul = 4);
+      patch = nir_umin(b, patch, nir_iadd_imm(b, ppi, -1));
+      nir_def *v = nir_vec3(b, patch, nir_channel(b, wg, 1),
+                            nir_channel(b, wg, 2));
+      nir_def_rewrite_uses_after(wg, v);
+      return true;
+   }
+   case nir_intrinsic_load_local_invocation_id: {
+      b->cursor = nir_after_instr(&intr->instr);
+      nir_def *x = nir_umod_imm(b, nir_channel(b, &intr->def, 0), pk->ops);
+      nir_def *v = nir_vec3(b, x, nir_imm_int(b, 0), nir_imm_int(b, 0));
+      nir_def_rewrite_uses_after(&intr->def, v);
+      return true;
+   }
+   default:
+      return false;
+   }
+}
+
+static unsigned
+panvk_tcs_pack_patches(nir_shader *nir, unsigned ops, bool writes_memory)
+{
+   const unsigned k = writes_memory ? 1 : MAX2(64 / MAX2(ops, 1), 1);
+   if (k == 1)
+      return 1;
+
+   /* Collect first: the pass adds loads of the same intrinsics. */
+   struct panvk_tcs_pack pk = {.ops = ops, .k = k};
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_builder b = nir_builder_create(impl);
+   struct util_dynarray list = UTIL_DYNARRAY_INIT;
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_intrinsic &&
+             (nir_instr_as_intrinsic(instr)->intrinsic ==
+                 nir_intrinsic_load_workgroup_id ||
+              nir_instr_as_intrinsic(instr)->intrinsic ==
+                 nir_intrinsic_load_local_invocation_id))
+            util_dynarray_append(&list, nir_instr_as_intrinsic(instr));
+      }
+   }
+   util_dynarray_foreach(&list, nir_intrinsic_instr *, it)
+      panvk_tcs_pack_ids(&b, *it, &pk);
+   util_dynarray_fini(&list);
+   nir_progress(true, impl, nir_metadata_none);
+   return k;
+}
+
 static void
 panvk_record_tess_info(struct panvk_shader *shader, const nir_shader *nir)
 {
@@ -3274,10 +3350,14 @@ panvk_compile_shader(struct panvk_device *dev,
 
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, panvk_tcs_widen_barrier,
                nir_metadata_all, NULL);
+      const bool tcs_writes_memory = nir->info.writes_memory;
       NIR_PASS(_, nir, poly_nir_lower_tcs, false);
+      shader->tcs.patches_per_wg = panvk_tcs_pack_patches(
+         nir, MAX2(shader->tcs.output_patch_size, 1), tcs_writes_memory);
       NIR_PASS(_, nir, poly_nir_lower_sysvals);
 
-      const unsigned wg = MAX2(shader->tcs.output_patch_size, 1);
+      const unsigned wg = MAX2(shader->tcs.output_patch_size, 1) *
+                          shader->tcs.patches_per_wg;
       panvk_nir_make_compute_shader(nir);
       nir->info.workgroup_size[0] = wg;
       NIR_PASS(_, nir, nir_lower_global_vars_to_local);
