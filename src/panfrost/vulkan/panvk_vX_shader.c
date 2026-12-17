@@ -3276,6 +3276,9 @@ panvk_compile_shader(struct panvk_device *dev,
             NIR_PASS(_, nir, nir_opt_constant_folding);
             NIR_PASS(_, nir, nir_recompute_io_bases, nir_var_shader_out);
          } else {
+            /* An API GS reads the patch ID as gl_PrimitiveIDIn. */
+            if (info->next_stage_mask & VK_SHADER_STAGE_GEOMETRY_BIT)
+               nir->info.next_stage = MESA_SHADER_GEOMETRY;
             NIR_PASS(_, nir, poly_nir_lower_tes, false);
             NIR_PASS(_, nir, poly_nir_lower_vs_before_gs);
          }
@@ -3583,6 +3586,12 @@ compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
             }
          }
       }
+
+      /* LOCAL (Valkyrie, RP4-93): a GS behind a TES reads gl_PrimitiveIDIn
+       * from the TES (the patch ID, see poly_nir_lower_tes()). */
+      if (infos[i].stage == MESA_SHADER_GEOMETRY && i > 0 &&
+          infos[i - 1].stage == MESA_SHADER_TESS_EVAL)
+         infos[i].nir->info.prev_stage = MESA_SHADER_TESS_EVAL;
 
       result = panvk_compile_shader(dev, &infos[i], state, vs_varying_layout,
                                     noperspective_varyings_ptr, pAllocator,
