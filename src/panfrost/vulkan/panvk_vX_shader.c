@@ -859,6 +859,103 @@ panvk_v9_lower_robust_vs_inputs(nir_shader *nir)
 }
 #endif
 
+/* LOCAL (Valkyrie, RP4-90 debug knob): VALK_NANSCRUB=SPEC replaces
+ * NaN/Inf in fragment shader colour outputs by 0, in the FS whose SPIR-V
+ * blake3 matches SPEC (see panvk_nanscrub()). Used to find which pass makes
+ * the non-finite values behind Heaven's black blocks. Unset = no change. The test is on the bits, so
+ * no float fast-math rule can fold it away. */
+static bool
+panvk_nanscrub_store(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_store_deref)
+      return false;
+   nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+   if (!nir_deref_mode_is(deref, nir_var_shader_out))
+      return false;
+   nir_variable *var = nir_deref_instr_get_variable(deref);
+   if (!var || var->data.location < FRAG_RESULT_DATA0 ||
+       glsl_get_base_type(deref->type) != GLSL_TYPE_FLOAT)
+      return false;
+   nir_def *v = intr->src[1].ssa;
+   if (v->bit_size != 32)
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *exp = nir_iand_imm(b, v, 0x7f800000);
+   nir_def *ok = nir_ine_imm(b, exp, 0x7f800000);
+   /* mark:SHIFT mode: a bright marker colour from 3 bits of the hash byte
+    * instead of 0, so the blur that spreads the value shows which shader made
+    * it (bit0 -> R, bit1 -> G, bit2 -> B, 1e4 when set). */
+   nir_def *repl = nir_imm_zero(b, v->num_components, 32);
+   const uint32_t *mark = data;
+   if (mark) {
+      nir_def *c[4];
+      for (unsigned i = 0; i < 4; i++)
+         c[i] = nir_imm_float(b, i < 3 && (*mark & (1u << i)) ? 1.0e4f : 0.0f);
+      if (v->num_components > 1) {
+         repl = nir_vec(b, c, v->num_components);
+      } else {
+         /* DXVK stores outputs one component at a time through a vector
+          * element deref with a constant index. */
+         unsigned comp = 0;
+         if (deref->deref_type == nir_deref_type_array &&
+             glsl_type_is_vector(nir_deref_instr_parent(deref)->type) &&
+             nir_src_is_const(deref->arr.index))
+            comp = MIN2(nir_src_as_uint(deref->arr.index), 3);
+         repl = c[comp];
+      }
+   }
+   nir_def *nv = nir_bcsel(b, ok, v, repl);
+   nir_src_rewrite(&intr->src[1], nv);
+   return true;
+}
+
+static bool
+panvk_nanscrub_match(const char *spec, const blake3_hash h)
+{
+   if (!strcmp(spec, "all"))
+      return true;
+   char hex[BLAKE3_HEX_LEN];
+   _mesa_blake3_format(hex, h);
+   bool neg = spec[0] == '!';
+   if (neg)
+      spec++;
+   bool hit = false;
+   for (const char *t = spec; *t && !hit;) {
+      size_t n = strcspn(t, ",");
+      unsigned lo, hi;
+      char tok[BLAKE3_HEX_LEN];
+      snprintf(tok, sizeof(tok), "%.*s", (int)MIN2(n, sizeof(tok) - 1), t);
+      if (sscanf(tok, "%x-%x", &lo, &hi) == 2 && strchr(tok, '-'))
+         hit = h[0] >= lo && h[0] <= hi;
+      else
+         hit = n && !strncmp(hex, tok, strlen(tok));
+      t += n + (t[n] == ',');
+   }
+   return hit != neg;
+}
+
+static void
+panvk_nanscrub(nir_shader *nir)
+{
+   /* Spec: "all", or a comma list of tokens, each LO-HI (first hash byte, hex)
+    * or a hex prefix of the blake3; a leading '!' inverts the match.
+    * "mark:SHIFT": every FS, marker colour from (hash byte 0 >> SHIFT) & 7. */
+   const char *spec = getenv("VALK_NANSCRUB");
+   if (!spec || nir->info.stage != MESA_SHADER_FRAGMENT || nir->info.internal)
+      return;
+   unsigned shift;
+   if (sscanf(spec, "mark:%u", &shift) == 1) {
+      uint32_t mark = (nir->info.source_blake3[0] >> shift) & 7;
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, panvk_nanscrub_store,
+               nir_metadata_control_flow, &mark);
+      return;
+   }
+   if (!panvk_nanscrub_match(spec, nir->info.source_blake3))
+      return;
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, panvk_nanscrub_store,
+            nir_metadata_control_flow, NULL);
+}
+
 static void
 panvk_preprocess_nir(struct vk_physical_device *vk_pdev,
                      nir_shader *nir,
@@ -866,6 +963,7 @@ panvk_preprocess_nir(struct vk_physical_device *vk_pdev,
 {
    struct panvk_physical_device *pdev = to_panvk_physical_device(vk_pdev);
 
+   panvk_nanscrub(nir);
    NIR_PASS(_, nir, panvk_lower_const_store_runs);
 
    /* Lower mediump temporary vars before NIR has the chance to screw it up

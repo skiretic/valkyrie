@@ -438,6 +438,21 @@ pan_shader_update_info(struct pan_shader_info *info, nir_shader *s,
          assert(!nir_is_denorm_preserve(execution_mode, 32));
          info->ftz_fp32 = true;
       }
+
+      /* LOCAL (Valkyrie, RP4-90): a shader that asks for no FP32 denorm mode
+       * gets FP32 flush-to-zero (hardware mode DX11), like desktop D3D/GL/VK
+       * drivers. In PRESERVE_SUBNORMALS mode FMUL/FMA keep denormals but
+       * FRSQ/FRCP/FLOG2 flush them on input, so `x > 0 ? v * rsq(x) : 0` sees
+       * x > 0 and still gets Inf (and 0 * Inf = NaN): Unigine Heaven's black
+       * blocks on DXVK (WineD3D-GL shows the same blocks). Flushing everywhere
+       * makes the guard and the transcendental agree. Internal (meta)
+       * shaders keep the old mode: copies and blits must not touch denormal
+       * texels.
+       * PAN_FTZ_DEFAULT=0 restores the old default (A/B knob). */
+      if (!info->ftz_fp32 && !s->info.internal &&
+          !nir_is_denorm_preserve(execution_mode, 32) &&
+          debug_get_bool_option("PAN_FTZ_DEFAULT", true))
+         info->ftz_fp32 = true;
    }
 }
 
