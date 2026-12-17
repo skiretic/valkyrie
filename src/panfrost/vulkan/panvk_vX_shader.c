@@ -2838,22 +2838,30 @@ panvk_compile_shader(struct panvk_device *dev,
       .robust_descriptors = dev->vk.enabled_features.nullDescriptor,
    };
 
+   /* LOCAL (Valkyrie, RP4-71, RP4-93 for the TES): keep what the
+    * passthrough GS needs. */
+   if ((info->stage == MESA_SHADER_VERTEX ||
+        info->stage == MESA_SHADER_TESS_EVAL) &&
+       info->nir->xfb_info && info->nir->xfb_info->output_count) {
+      size_t sz = nir_xfb_info_size(info->nir->xfb_info->output_count);
+      shader->xfb.info = malloc(sz);
+      if (!shader->xfb.info) {
+         vk_shader_free(&dev->vk, pAllocator, &shader->vk);
+         return panvk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+      memcpy(shader->xfb.info, info->nir->xfb_info, sz);
+      for (unsigned i = 0; i < 4; i++)
+         shader->xfb.stride[i] = info->nir->info.xfb_stride[i];
+   }
+   if (info->stage == MESA_SHADER_TESS_EVAL) {
+      shader->xfb.clip_n = info->nir->info.clip_distance_array_size;
+      shader->xfb.cull_n = info->nir->info.cull_distance_array_size;
+   }
+
    switch (info->stage) {
    case MESA_SHADER_VERTEX: {
       VkShaderStageFlags next_stage_mask = info->next_stage_mask;
 
-      /* LOCAL (Valkyrie, RP4-71): keep what the passthrough GS needs. */
-      if (info->nir->xfb_info && info->nir->xfb_info->output_count) {
-         size_t sz = nir_xfb_info_size(info->nir->xfb_info->output_count);
-         shader->xfb.info = malloc(sz);
-         if (!shader->xfb.info) {
-            vk_shader_free(&dev->vk, pAllocator, &shader->vk);
-            return panvk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
-         }
-         memcpy(shader->xfb.info, info->nir->xfb_info, sz);
-         for (unsigned i = 0; i < 4; i++)
-            shader->xfb.stride[i] = info->nir->info.xfb_stride[i];
-      }
       /* LOCAL (Valkyrie, RP4-90): every passthrough GS (XFB, polygon mode)
        * copies the merged clip/cull array with these sizes. */
       shader->xfb.clip_n = info->nir->info.clip_distance_array_size;
@@ -3227,7 +3235,9 @@ panvk_compile_shader(struct panvk_device *dev,
       VkShaderStageFlags next_stage_mask = info->next_stage_mask;
       if (info->nir->xfb_info != NULL)
          next_stage_mask |= VK_SHADER_STAGE_GEOMETRY_BIT;
-      const bool needs_sw = next_stage_mask & VK_SHADER_STAGE_GEOMETRY_BIT;
+      /* The SW variant also feeds the passthrough GSs (XFB, polygon mode). */
+      const bool needs_sw = (next_stage_mask & VK_SHADER_STAGE_GEOMETRY_BIT) ||
+                            panvk_vs_needs_polymode_gs(&dev->vk, state);
 
       panvk_lower_nir(dev, info->nir, info->set_layout_count,
                       info->set_layouts, info->robustness, state,
@@ -3854,7 +3864,8 @@ struct panvk_shader *
 panvk_per_arch(xfb_passthrough_gs)(struct panvk_device *dev,
                                    struct panvk_shader *vs, enum mesa_prim prim)
 {
-   assert(vs->vk.stage == MESA_SHADER_VERTEX && vs->xfb.info);
+   assert((vs->vk.stage == MESA_SHADER_VERTEX ||
+           vs->vk.stage == MESA_SHADER_TESS_EVAL) && vs->xfb.info);
    assert(prim < ARRAY_SIZE(vs->xfb.passthrough));
    return panvk_build_passthrough_gs(dev, vs, prim, true, 0, 0,
                                      &vs->xfb.passthrough[prim]);
@@ -3868,7 +3879,8 @@ panvk_per_arch(polymode_passthrough_gs)(struct panvk_device *dev,
                                         struct panvk_shader *vs,
                                         uint8_t polygon_mode, uint8_t cull_det)
 {
-   assert(vs->vk.stage == MESA_SHADER_VERTEX);
+   assert(vs->vk.stage == MESA_SHADER_VERTEX ||
+          vs->vk.stage == MESA_SHADER_TESS_EVAL);
    assert(polygon_mode >= 1 && polygon_mode <= 2 && cull_det < 4);
    return panvk_build_passthrough_gs(
       dev, vs, MESA_PRIM_TRIANGLES, false, polygon_mode, cull_det,
@@ -4076,8 +4088,9 @@ panvk_deserialize_shader(struct vk_device *vk_dev, struct blob_reader *blob,
       }
    }
 
-   /* LOCAL (Valkyrie, RP4-71) */
-   if (shader->vk.stage == MESA_SHADER_VERTEX) {
+   /* LOCAL (Valkyrie, RP4-71, RP4-93) */
+   if (shader->vk.stage == MESA_SHADER_VERTEX ||
+       shader->vk.stage == MESA_SHADER_TESS_EVAL) {
       uint32_t n = blob_read_uint32(blob);
       /* LOCAL (Valkyrie, RP4-90): sizes for any passthrough GS. */
       shader->xfb.clip_n = blob_read_uint8(blob);
@@ -4223,8 +4236,9 @@ panvk_shader_serialize(struct vk_device *vk_dev,
       blob_write_bytes(blob, &shader->tcs, sizeof(shader->tcs));
    }
 
-   /* LOCAL (Valkyrie, RP4-71) */
-   if (shader->vk.stage == MESA_SHADER_VERTEX) {
+   /* LOCAL (Valkyrie, RP4-71, RP4-93) */
+   if (shader->vk.stage == MESA_SHADER_VERTEX ||
+       shader->vk.stage == MESA_SHADER_TESS_EVAL) {
       uint32_t n = shader->xfb.info ? shader->xfb.info->output_count : 0;
       blob_write_uint32(blob, n);
       blob_write_uint8(blob, shader->xfb.clip_n);

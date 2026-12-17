@@ -672,14 +672,15 @@ PANLIB_TESS_KERNEL(quad, poly_tess_quad_process)
 /* Inclusive prefix sum of the per-patch index counts (one workgroup; the
  * libagx version assumes 32-wide subgroups), then allocate the index buffer
  * and the points behind it (see poly_heap_alloc_points()) and write the
- * VkDrawIndexedIndirectCommand of the rasterization draw. A draw whose
- * buffers do not fit the poly heap, or with more than max_indices indices
- * (0 = no cap: the tiler heap charge), is dropped: empty draw, index_buffer
- * 0. */
+ * VkDrawIndexedIndirectCommand of the rasterization draw. The poly heap is
+ * reset per batch, so its bottom also bounds what the batch's tessellation
+ * draws hand to the tiler: a draw whose buffers would take the bottom past
+ * heap_limit bytes (the tessellation share of the batch's tiler heap budget,
+ * see jm_tess_heap_limit()) is dropped: empty draw, index_buffer 0. */
 #define PANLIB_TESS_SCAN_WG 128
 KERNEL(128)
 panlib_jm_prefix_sum_tess(global struct poly_tess_params *p,
-                          uint32_t max_indices)
+                          uint32_t heap_limit)
 {
    local ulong partial[PANLIB_TESS_SCAN_WG];
    const uint t = cl_local_id.x;
@@ -717,12 +718,13 @@ panlib_jm_prefix_sum_tess(global struct poly_tess_params *p,
    /* acc is the total here (the last chunk ends at n). */
    global uint32_t *desc = p->out_draws;
    uint offs = 0;
-   bool ok = n > 0 && acc > 0 && acc <= 0x3fffffff &&
-             (!max_indices || acc <= max_indices);
+   bool ok = n > 0 && acc > 0 && acc <= 0x3fffffff;
    if (ok) {
       /* indices, alignment, points */
       const ulong size = acc * 4 + 16 + acc * sizeof(struct poly_tess_point);
-      ok = poly_heap_try_alloc_offs(p->heap, size, 16, &offs);
+      const ulong bottom = *(volatile global uint *)&p->heap->bottom;
+      ok = bottom + size + 16 <= heap_limit &&
+           poly_heap_try_alloc_offs(p->heap, size, 16, &offs);
    }
 
    if (!ok) {

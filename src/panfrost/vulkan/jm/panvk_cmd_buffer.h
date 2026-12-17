@@ -95,6 +95,11 @@ struct panvk_batch {
    bool jm_poly_heap_ready;
    unsigned jm_poly_heap_job;
    uint64_t jm_poly_est;
+   /* LOCAL (Valkyrie, RP4-93): the batch holds a tessellation draw and was
+    * charged the tessellation share of its tiler heap budget (the
+    * tessellator output is only bounded on the GPU, see
+    * panlib_jm_prefix_sum_tess()). */
+   bool jm_tess_reserved;
 };
 
 enum panvk_cmd_event_op_type {
