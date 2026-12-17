@@ -5190,6 +5190,7 @@ jm_draw_tess(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
          .attrib_infos = attrib_infos_dev_addr,
          .attribs_mask = attribs_mask,
          .in_index_size_B = draw->info.index.index_size,
+         .tcs_patches_per_wg = MAX2(tcs_shader->tcs.patches_per_wg, 1),
          .in_index_buffer_range_el =
             draw->info.index.index_size
                ? draw->info.index.buffer_size / draw->info.index.index_size
@@ -5218,7 +5219,9 @@ jm_draw_tess(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
    } else {
       const uint32_t vs_grid[3] = {draw->info.vertex.count,
                                    draw->info.instance.count, 1};
-      const uint32_t tcs_grid[3] = {in_patches, draw->info.instance.count, 1};
+      const uint32_t tcs_grid[3] = {
+         DIV_ROUND_UP(in_patches, MAX2(tcs_shader->tcs.patches_per_wg, 1)),
+         draw->info.instance.count, 1};
 
       if (vs->bin_size) {
          dep = jm_launch_gfx_cs(cmdbuf, vs, &gfx->vs.desc, vs_grid, dep);

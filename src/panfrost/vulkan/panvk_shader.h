@@ -580,6 +580,8 @@ struct panvk_shader {
       uint32_t output_patch_size;
       uint32_t nr_patch_outputs;
       uint32_t output_stride;
+      /* Patches per compute workgroup (see panvk_tcs_pack_patches()). */
+      uint32_t patches_per_wg;
       uint64_t per_vertex_outputs;
    } tcs;
 
