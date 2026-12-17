@@ -1355,18 +1355,22 @@ poly_tess_quad_process(constant struct poly_tess_params *p, uint32_t patch,
          };
 
          for (int edge = 0; edge < QUAD_EDGES; edge++) {
-            int odd[QUAD_AXES] = {edge & 0x1, ((edge + 1) & 0x1)};
+            /* LOCAL (Valkyrie, RP4-93): scalars, not an int odd[2] array:
+             * an index loaded back from private memory keeps the
+             * tessellator's state in scratch on Mali (see
+             * bi_lower_scratch_to_split_vars()). */
+            const int odd0 = edge & 0x1, odd1 = (edge + 1) & 0x1;
             int perpendicularAxisPoint =
-               (edge < 2) ? startPoint : endPoint[odd[0]];
-            FXP fxpPerpParam = PlacePointIn1D(&insideTessFactorCtx[odd[0]],
-                                              insideTessFactorOdd[odd[0]],
+               (edge < 2) ? startPoint : endPoint[odd0];
+            FXP fxpPerpParam = PlacePointIn1D(&insideTessFactorCtx[odd0],
+                                              insideTessFactorOdd[odd0],
                                               perpendicularAxisPoint);
 
-            for (int p = startPoint; p < endPoint[odd[1]]; p++,
+            for (int p = startPoint; p < endPoint[odd1]; p++,
                      pointOffset++) // don't include end: next edge starts with
                                     // it.
             {
-               bool odd_ = odd[1];
+               bool odd_ = odd1;
                int q = ((edge == 1) || (edge == 2))
                           ? p
                           : endPoint[odd_] - (p - startPoint);
