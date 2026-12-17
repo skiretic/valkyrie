@@ -3134,6 +3134,25 @@ panvk_compile_shader(struct panvk_device *dev,
       /* VS (if known) decides the memory layout */
       inputs.varying_layout = vs_varying_layout;
 
+#if PAN_ARCH == 9
+      /* LOCAL (Valkyrie, RP4-90): without the VS layout (fast-linked FS
+       * library) every varying is an LD_VAR through an attribute descriptor
+       * at the start of the FS driver set, and the dummy sampler and the
+       * dynamic buffers come after them. Descriptor lowering bakes those
+       * indices from fs_varying_attr_desc_count, which was only set after
+       * the compile (0 here): the clip/cull inputs added below then moved
+       * the sampler and dynamic buffers at draw time, but not in the shader
+       * (203 fast_linked_library input attachment dEQP fails with the
+       * switch on). Reserve the count up front: the inputs the FS has now
+       * plus at most 6 the clip/cull lowering adds (2 cull-distance slots,
+       * 2 clip slots, 2 cull indicator slots). */
+      uint32_t dxvk_fs_varying_descs = 0;
+      if (PANVK_DEBUG(DXVK) && !vs_varying_layout) {
+         dxvk_fs_varying_descs = nir->num_inputs + 6;
+         shader->desc_info.fs_varying_attr_desc_count = dxvk_fs_varying_descs;
+      }
+#endif
+
       panvk_lower_nir(dev, nir, info->set_layout_count, info->set_layouts,
                       info->robustness, state, &shader->desc_info);
 
@@ -3216,6 +3235,17 @@ panvk_compile_shader(struct panvk_device *dev,
       shader->desc_info.fs_varying_attr_desc_count =
          variant->info.bifrost.uses_ld_var ? nir->num_inputs : 0;
       #endif
+#if PAN_ARCH == 9
+      /* LOCAL (Valkyrie, RP4-90): keep the count descriptor lowering used,
+       * see dxvk_fs_varying_descs above. */
+      if (dxvk_fs_varying_descs) {
+         if (nir->num_inputs > dxvk_fs_varying_descs)
+            mesa_loge("panvk: FS has %u inputs, %u varying descriptors "
+                      "reserved", nir->num_inputs, dxvk_fs_varying_descs);
+         shader->desc_info.fs_varying_attr_desc_count =
+            MAX2(nir->num_inputs, dxvk_fs_varying_descs);
+      }
+#endif
 
       break;
    }
