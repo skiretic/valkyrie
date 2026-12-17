@@ -729,6 +729,30 @@ nir_shader_has_local_variables(const nir_shader *nir)
 }
 
 static bool pan_nir_lower_buf_image_access(nir_shader *nir, unsigned arch);
+
+/* LOCAL (Valkyrie, RP4-93): nir_lower_scratch_to_var() indexes the variable
+ * with udiv_aligned_4(offset), and the scratch offsets of the OpenCL kernels
+ * (libpan, 62-bit generic pointers) are 64-bit. nir_opt_algebraic_late()
+ * turns that into a 64-bit ushr after int64 lowering has run, and the backend
+ * has no 64-bit shift (it emitted a v4i8 shift of the low word: dynamically
+ * indexed private arrays read the wrong slot, e.g. the tessellator's
+ * per-edge state). Split the 64-bit ones into 32-bit shifts here. */
+static bool
+bi_lower_udiv_aligned_4_64(nir_builder *b, nir_alu_instr *alu, void *data)
+{
+   if (alu->op != nir_op_udiv_aligned_4 || alu->def.bit_size != 64)
+      return false;
+
+   b->cursor = nir_before_instr(&alu->instr);
+   nir_def *src = nir_ssa_for_alu_src(b, alu, 0);
+   nir_def *lo = nir_unpack_64_2x32_split_x(b, src);
+   nir_def *hi = nir_unpack_64_2x32_split_y(b, src);
+   nir_def *res = nir_pack_64_2x32_split(
+      b, nir_ior(b, nir_ushr_imm(b, lo, 2), nir_ishl_imm(b, hi, 30)),
+      nir_ushr_imm(b, hi, 2));
+   nir_def_replace(&alu->def, res);
+   return true;
+}
 static bool bi_should_idvs(nir_shader *nir, const struct pan_compile_inputs *inputs);
 static bool bifrost_nir_lower_vs_atomics(nir_shader *nir);
 
@@ -872,6 +896,8 @@ bifrost_postprocess_nir(nir_shader *nir,
     *       until it doesn't emit kilobytes of scratch access.
     */
    NIR_PASS(_, nir, nir_lower_scratch_to_var);
+   NIR_PASS(_, nir, nir_shader_alu_pass, bi_lower_udiv_aligned_4_64,
+            nir_metadata_control_flow, NULL);
 
    if (nir_shader_has_local_variables(nir)) {
       /* Lower indirect access on small arrays to if/else trees.  After
