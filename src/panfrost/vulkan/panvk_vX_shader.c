@@ -797,6 +797,68 @@ panvk_lower_vs_vertex_guard(nir_shader *nir, bool robust_vertex_inputs)
 }
 #endif
 
+#if PAN_ARCH == 9
+/* LOCAL (Valkyrie, RP4-90): robustBufferAccess2 for vertex attributes under
+ * PANVK_DEBUG=dxvk. The v9 attribute fetch is bounded by the BUFFER
+ * descriptor, but its out-of-range value is not Vulkan's (OBS robprobe 12-16:
+ * (0,0,0,0) for formats without alpha, (0,0,0,1) for formats with alpha; a
+ * null vertex buffer the same). Vulkan wants zero with the format's missing
+ * components, i.e. (0,0,0,1) without alpha and (0,0,0,0) with. The shader
+ * does not know the formats (dynamic vertex input), so the draw passes per
+ * attribute the first out-of-range fetch index and an alpha bit (sysvals
+ * vs.attrib_limit / vs.attrib_flags, filled in cmd_prepare_draw_sysvals) and
+ * every load_input is replaced by that value out of range. HW VS variant
+ * only (the SW VS of GS/XFB draws keeps the hardware value). */
+static bool
+panvk_v9_lower_robust_vs_input(nir_builder *b, nir_intrinsic_instr *intr,
+                               UNUSED void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_input ||
+       intr->def.bit_size > 32 || !nir_src_is_const(intr->src[0]))
+      return false;
+
+   const nir_io_semantics io = nir_intrinsic_io_semantics(intr);
+   const unsigned loc = io.location + nir_src_as_uint(intr->src[0]);
+   if (loc < VERT_ATTRIB_GENERIC0 ||
+       loc - VERT_ATTRIB_GENERIC0 >= MAX_VS_ATTRIBS)
+      return false;
+   const unsigned a = loc - VERT_ATTRIB_GENERIC0;
+
+   b->cursor = nir_after_instr(&intr->instr);
+   nir_def *flags = load_sysval(b, graphics, 32, vs.attrib_flags);
+   nir_def *limit = load_sysval(b, graphics, 32, vs.attrib_limit[a]);
+   nir_def *per_inst = nir_i2b(b, nir_iand_imm(b, flags, 1u << a));
+   nir_def *id =
+      nir_bcsel(b, per_inst, nir_load_instance_id(b), nir_load_raw_vertex_id(b));
+   nir_def *in = nir_ult(b, id, limit);
+
+   const unsigned bit_size = intr->def.bit_size;
+   const bool is_float = nir_alu_type_get_base_type(
+                            nir_intrinsic_dest_type(intr)) == nir_type_float;
+   nir_def *one = is_float ? nir_imm_floatN_t(b, 1.0, bit_size)
+                           : nir_imm_intN_t(b, 1, bit_size);
+   nir_def *zero = nir_imm_zero(b, 1, bit_size);
+   nir_def *no_alpha = nir_i2b(b, nir_iand_imm(b, flags, 1u << (16 + a)));
+
+   nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+   const unsigned first = nir_intrinsic_component(intr);
+   for (unsigned i = 0; i < intr->def.num_components; i++) {
+      nir_def *oob = first + i == 3 ? nir_bcsel(b, no_alpha, one, zero) : zero;
+      comps[i] = nir_bcsel(b, in, nir_channel(b, &intr->def, i), oob);
+   }
+   nir_def *res = nir_vec(b, comps, intr->def.num_components);
+   nir_def_rewrite_uses_after(&intr->def, res);
+   return true;
+}
+
+static bool
+panvk_v9_lower_robust_vs_inputs(nir_shader *nir)
+{
+   return nir_shader_intrinsics_pass(nir, panvk_v9_lower_robust_vs_input,
+                                     nir_metadata_control_flow, NULL);
+}
+#endif
+
 static void
 panvk_preprocess_nir(struct vk_physical_device *vk_pdev,
                      nir_shader *nir,
@@ -1040,7 +1102,7 @@ is_robust_texel_buf_intr(const nir_intrinsic_instr *intr,
                          UNUSED const void *data)
 {
    switch (intr->intrinsic) {
-   case nir_intrinsic_image_deref_load:
+   /* Loads: panvk_v9_lower_robust_texel_loads (format-aware OOB value). */
    case nir_intrinsic_image_deref_store:
    case nir_intrinsic_image_deref_atomic:
    case nir_intrinsic_image_deref_atomic_swap:
@@ -1048,6 +1110,94 @@ is_robust_texel_buf_intr(const nir_intrinsic_instr *intr,
    default:
       return false;
    }
+}
+#endif
+
+#if PAN_ARCH == 9
+/* LOCAL (Valkyrie, RP4-90): robustBufferAccess2 / nullDescriptor reads of
+ * texel buffers under PANVK_DEBUG=dxvk. v9 texel buffer reads are LEA_BUF +
+ * LD_CVT with the conversion kept in dword 7 of the BUFFER descriptor; nothing
+ * bounds them. Vulkan wants an out-of-range texel to read as zero with the
+ * format's missing components filled in, i.e. (0,0,0,1) when the format has
+ * no alpha and (0,0,0,0) when it has. The shader does not know the format
+ * (uniform texel buffers, storage texel buffers without a format qualifier),
+ * so CreateBufferView / GetDescriptorEXT put a second conversion in dword 6:
+ * CONSTANT with 0001 or 0000. Out of range, the read goes to element 0 with
+ * that conversion (a CONSTANT format reads no memory; element 0 keeps the
+ * address inside the view anyway). A null descriptor has 0 in both dwords,
+ * which pan_nir_load_va_buf_cvt already maps to CONSTANT 0000.
+ * Runs after descriptor lowering (handles are resource-table handles). */
+static nir_def *
+panvk_v9_robust_texel_addr_cvt(nir_builder *b, nir_def *handle, nir_def *idx,
+                               nir_def **cvt_out)
+{
+   nir_def *size = pan_nir_load_va_desc(b, 1, 32, handle, 1 * 4);
+   nir_def *stride = pan_nir_load_va_desc(b, 1, 32, handle, 4 * 4);
+   /* idx < 2^28 keeps idx * stride + stride (stride <= 16) inside 32 bits;
+    * a larger index is past any 32-bit size anyway. Negative = huge. */
+   nir_def *end = nir_iadd(b, nir_imul(b, idx, stride), stride);
+   nir_def *in = nir_iand(b, nir_ult_imm(b, idx, 1u << 28), nir_uge(b, size, end));
+   in = nir_iand(b, in, nir_ine_imm(b, stride, 0));
+
+   nir_def *oob_cvt = pan_nir_load_va_desc(b, 1, 32, handle, 6 * 4);
+   nir_def *zero_cvt = nir_imm_int(b, MALI_CONSTANT << 12 |
+                                         MALI_RGB_COMPONENT_ORDER_0000);
+   oob_cvt = nir_bcsel(b, nir_ieq_imm(b, oob_cvt, 0), zero_cvt, oob_cvt);
+   *cvt_out = nir_bcsel(b, in, pan_nir_load_va_buf_cvt(b, handle), oob_cvt);
+
+   nir_def *eff_idx = nir_bcsel(b, in, idx, nir_imm_int(b, 0));
+   return nir_pack_64_2x32(b, nir_lea_buf_pan(b, handle, eff_idx));
+}
+
+struct panvk_robust_texel_ctx {
+   bool storage, uniform;
+};
+
+static bool
+panvk_v9_lower_robust_texel_load(nir_builder *b, nir_instr *instr, void *data)
+{
+   const struct panvk_robust_texel_ctx *ctx = data;
+
+   if (instr->type == nir_instr_type_intrinsic) {
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      if (!ctx->storage || intr->intrinsic != nir_intrinsic_image_load ||
+          nir_intrinsic_image_dim(intr) != GLSL_SAMPLER_DIM_BUF)
+         return false;
+
+      b->cursor = nir_before_instr(instr);
+      nir_def *cvt;
+      nir_def *addr = panvk_v9_robust_texel_addr_cvt(
+         b, intr->src[0].ssa, nir_channel(b, intr->src[1].ssa, 0), &cvt);
+      nir_def *val = nir_load_global_cvt_pan(
+         b, intr->def.num_components, intr->def.bit_size, addr, cvt,
+         .dest_type = nir_intrinsic_dest_type(intr));
+      nir_def_replace(&intr->def, val);
+      return true;
+   }
+
+   if (instr->type == nir_instr_type_tex) {
+      nir_tex_instr *tex = nir_instr_as_tex(instr);
+      if (!ctx->uniform || tex->op != nir_texop_txf ||
+          tex->sampler_dim != GLSL_SAMPLER_DIM_BUF)
+         return false;
+
+      int h = nir_tex_instr_src_index(tex, nir_tex_src_texture_handle);
+      int c = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+      if (h < 0 || c < 0)
+         return false;
+
+      b->cursor = nir_before_instr(instr);
+      nir_def *cvt;
+      nir_def *addr = panvk_v9_robust_texel_addr_cvt(
+         b, tex->src[h].src.ssa, nir_channel(b, tex->src[c].src.ssa, 0), &cvt);
+      nir_def *val = nir_load_global_cvt_pan(b, tex->def.num_components,
+                                             tex->def.bit_size, addr, cvt,
+                                             .dest_type = tex->dest_type);
+      nir_def_replace(&tex->def, val);
+      return true;
+   }
+
+   return false;
 }
 #endif
 
@@ -1367,6 +1517,21 @@ panvk_lower_nir(struct panvk_device *dev, nir_shader *nir,
 
    panvk_per_arch(nir_lower_descriptors)(nir, dev, rs, set_layout_count,
                                          set_layouts, state, desc_info);
+
+#if PAN_ARCH == 9
+   if (PANVK_DEBUG(DXVK)) {
+      const struct panvk_robust_texel_ctx rt = {
+         .storage = rs->storage_buffers ==
+                    VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT,
+         .uniform = rs->uniform_buffers ==
+                    VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT,
+      };
+      if (rt.storage || rt.uniform)
+         NIR_PASS(_, nir, nir_shader_instructions_pass,
+                  panvk_v9_lower_robust_texel_load, nir_metadata_none,
+                  (void *)&rt);
+   }
+#endif
 
    NIR_PASS(_, nir, nir_lower_var_copies);
    NIR_PASS(_, nir, nir_lower_memcpy);
@@ -2537,6 +2702,10 @@ panvk_compile_shader(struct panvk_device *dev,
             panvk_nir_lower_compute_vs(nir);
 
 #if PAN_ARCH == 9
+         if (v == PANVK_VS_VARIANT_HW && PANVK_DEBUG(DXVK) &&
+             info->robustness->vertex_inputs ==
+                VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT)
+            NIR_PASS(_, nir, panvk_v9_lower_robust_vs_inputs);
          if (v == PANVK_VS_VARIANT_HW) {
             NIR_PASS(_, nir, panvk_lower_vs_vertex_guard,
                      info->robustness->vertex_inputs !=

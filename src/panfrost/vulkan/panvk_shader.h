@@ -217,6 +217,14 @@ struct panvk_graphics_sysvals {
        * UNORM depth format, 0 = float format (r from the primitive's depth).
        * constant/slope 0 when depth bias is off. */
       float db_constant, db_r, db_slope, db_clamp;
+      /* LOCAL (Valkyrie, RP4-90): robustBufferAccess2 vertex fetch under
+       * PANVK_DEBUG=dxvk, see panvk_v9_lower_robust_vs_inputs(). Per
+       * attribute: the fetch is in range if its index (raw vertex ID, or
+       * instance ID for per-instance attributes) is below attrib_limit.
+       * attrib_flags bit a = attribute a is per-instance, bit 16 + a = its
+       * format has no alpha (out of range reads (0,0,0,1), else 0). */
+      uint32_t attrib_flags;
+      uint32_t attrib_limit[MAX_VS_ATTRIBS];
 #endif
    } vs;
 

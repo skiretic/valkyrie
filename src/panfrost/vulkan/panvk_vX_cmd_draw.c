@@ -896,6 +896,77 @@ vs_vertex_attrib_max(const struct panvk_cmd_buffer *cmdbuf,
 }
 #endif
 
+#if PAN_ARCH == 9
+/* LOCAL (Valkyrie, RP4-90): per-attribute fetch limits for the
+ * robustBufferAccess2 vertex fetch (panvk_v9_lower_robust_vs_inputs()).
+ * Per-vertex attributes: the hardware fetches element raw vertex ID at
+ * attribute offset; per-instance ones element instance_id / divisor at an
+ * offset that already holds firstInstance * stride (direct draws; indirect
+ * draws get it from the draw helper, so their per-instance limit is left
+ * unbounded unless the buffer is null). */
+static void
+vs_robust_attrib_sysvals(struct panvk_cmd_buffer *cmdbuf,
+                         const struct panvk_shader_variant *vs,
+                         const struct panvk_draw_info *info,
+                         BITSET_WORD *dirty_sysvals)
+{
+   const struct vk_dynamic_graphics_state *dyns =
+      &cmdbuf->vk.dynamic_graphics_state;
+   const struct vk_vertex_input_state *vi = dyns->vi;
+   const uint32_t read =
+      (vs->info.attributes_read & VERT_BIT_GENERIC_ALL) >> VERT_ATTRIB_GENERIC0;
+   uint32_t flags = 0;
+
+   u_foreach_bit(i, read) {
+      if (i >= MAX_VS_ATTRIBS)
+         break;
+
+      uint32_t limit = UINT32_MAX;
+      if (vi->attributes_valid & BITFIELD_BIT(i)) {
+         const struct vk_vertex_attribute_state *attrib = &vi->attributes[i];
+         const uint32_t b = attrib->binding;
+         const struct vk_vertex_binding_state *bind = &vi->bindings[b];
+         const uint32_t stride = dyns->vi_binding_strides[b];
+         const struct panvk_attrib_buf *vb = &cmdbuf->state.gfx.vb.bufs[b];
+         const enum pipe_format pfmt = vk_format_to_pipe_format(attrib->format);
+         const bool per_inst = bind->input_rate == VK_VERTEX_INPUT_RATE_INSTANCE;
+         const bool null_vb = !(vi->bindings_valid & BITFIELD_BIT(b)) ||
+                              (vb->address == 0 && vb->size == 0);
+
+         if (per_inst)
+            flags |= BITFIELD_BIT(i);
+         if (!util_format_has_alpha(pfmt))
+            flags |= BITFIELD_BIT(16 + i);
+
+         uint64_t base = attrib->offset;
+         const bool fixed = stride == 0 || (per_inst && bind->divisor == 0);
+         if (per_inst && !fixed)
+            base += (uint64_t)info->instance.base * stride;
+
+         if (null_vb) {
+            limit = 0;
+         } else if (per_inst && info->indirect.buffer_dev_addr && !fixed) {
+            limit = UINT32_MAX;
+         } else {
+            const uint64_t end = base + util_format_get_blocksize(pfmt);
+            if (vb->size < end) {
+               limit = 0;
+            } else if (fixed) {
+               limit = UINT32_MAX;
+            } else {
+               uint64_t n = (vb->size - end) / stride + 1;
+               if (per_inst)
+                  n *= bind->divisor;
+               limit = n > UINT32_MAX ? UINT32_MAX : (uint32_t)n;
+            }
+         }
+      }
+      set_gfx_sysval(cmdbuf, dirty_sysvals, vs.attrib_limit[i], limit);
+   }
+   set_gfx_sysval(cmdbuf, dirty_sysvals, vs.attrib_flags, flags);
+}
+#endif
+
 /* This value has been selected to get
  * dEQP-VK.draw.renderpass.inverted_depth_ranges.nodepthclamp_deltazero passing.
  */
@@ -945,6 +1016,8 @@ panvk_per_arch(cmd_prepare_draw_sysvals)(struct panvk_cmd_buffer *cmdbuf,
          set_gfx_sysval(cmdbuf, dirty_sysvals, vs.vertex_attrib_max,
                         vs_vertex_attrib_max(cmdbuf, hw_vs));
       }
+      if (hw_vs && shader_uses_sysval(hw_vs, graphics, vs.attrib_flags))
+         vs_robust_attrib_sysvals(cmdbuf, hw_vs, info, dirty_sysvals);
    }
 #endif
 

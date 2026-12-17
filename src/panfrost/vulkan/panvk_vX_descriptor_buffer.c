@@ -6,6 +6,8 @@
 #include "genxml/gen_macros.h"
 
 #include "panvk_buffer.h"
+#include "panvk_buffer_view.h"
+#include "panvk_instance.h"
 #include "panvk_cmd_alloc.h"
 #include "panvk_cmd_buffer.h"
 #include "panvk_cmd_desc_state.h"
@@ -151,6 +153,12 @@ panvk_per_arch(GetDescriptorEXT)(VkDevice _device,
          cfg.conversion = conv;
          cfg.stride = stride;
       }
+#if PAN_ARCH == 9
+      /* LOCAL (Valkyrie, RP4-90): out-of-range conversion, see CreateBufferView. */
+      if (is_texel_buffer && PANVK_DEBUG(DXVK))
+         buffer.opaque[6] = panvk_texel_oob_cvt(
+            vk_format_to_pipe_format(buffer_info->format));
+#endif
       memcpy(pDescriptor, &buffer, PANVK_DESCRIPTOR_SIZE);
    } else {
       struct mali_null_descriptor_packed nulldesc;
