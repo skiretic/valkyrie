@@ -16,6 +16,7 @@
 #include "util/ralloc.h"
 #include "util/u_math.h"
 #include "nir.h"
+#include "util/u_dynarray.h"
 #include "nir_builder_opcodes.h"
 #include "nir_intrinsics.h"
 #include "nir_intrinsics_indices.h"
@@ -507,6 +508,10 @@ lower_id(nir_builder *b, nir_intrinsic_instr *intr, void *data)
  * summed prior to running the real geometry shader. This is skipped if the
  * counts are statically known.
  */
+static bool strip_side_effect_from_main(nir_builder *b,
+                                        nir_intrinsic_instr *intr,
+                                        void *data);
+
 static nir_shader *
 create_geometry_count_shader(nir_shader *gs, struct lower_gs_state *state)
 {
@@ -522,6 +527,18 @@ create_geometry_count_shader(nir_shader *gs, struct lower_gs_state *state)
 
    NIR_PASS(_, shader, nir_shader_intrinsics_pass, lower_gs_count_instr,
             nir_metadata_control_flow, state);
+
+   /* LOCAL (Valkyrie, RP4-93): the rasterization shader runs the memory side
+    * effects (guard_gs_side_effects()); do not run them twice. */
+   bool progress;
+   do {
+      progress = false;
+      NIR_PASS(progress, shader, nir_shader_intrinsics_pass,
+               strip_side_effect_from_main, nir_metadata_control_flow,
+               (void *)true);
+      NIR_PASS(progress, shader, nir_opt_dce);
+      NIR_PASS(progress, shader, nir_opt_dead_cf);
+   } while (progress);
 
    NIR_PASS(_, shader, nir_shader_intrinsics_pass, lower_id,
             nir_metadata_control_flow, NULL);
@@ -643,6 +660,10 @@ strip_side_effect_from_main(nir_builder *b, nir_intrinsic_instr *intr,
                             void *data)
 {
    switch (intr->intrinsic) {
+   case nir_intrinsic_ssbo_atomic:      /* LOCAL (Valkyrie, RP4-93) */
+   case nir_intrinsic_ssbo_atomic_swap: /* LOCAL (Valkyrie, RP4-93) */
+   case nir_intrinsic_image_deref_atomic:      /* LOCAL (Valkyrie) */
+   case nir_intrinsic_image_deref_atomic_swap: /* LOCAL (Valkyrie) */
    case nir_intrinsic_global_atomic:
    case nir_intrinsic_global_atomic_swap:
    case nir_intrinsic_image_atomic:
@@ -656,6 +677,8 @@ strip_side_effect_from_main(nir_builder *b, nir_intrinsic_instr *intr,
 
       return false;
 
+   case nir_intrinsic_store_ssbo:         /* LOCAL (Valkyrie, RP4-93) */
+   case nir_intrinsic_image_deref_store:  /* LOCAL (Valkyrie, RP4-93) */
    case nir_intrinsic_store_global:
    case nir_intrinsic_image_store:
    case nir_intrinsic_bindless_image_store:
@@ -682,6 +705,84 @@ stream_multiplier(const nir_shader *gs)
 {
    unsigned nr_streams = util_last_bit(gs->info.gs.active_stream_mask);
    return util_next_power_of_two(nr_streams);
+}
+
+/* LOCAL (Valkyrie, RP4-93): memory side effects of the GS body. */
+static bool
+is_gs_side_effect(const nir_intrinsic_instr *intr)
+{
+   switch (intr->intrinsic) {
+   case nir_intrinsic_store_ssbo:
+   case nir_intrinsic_ssbo_atomic:
+   case nir_intrinsic_ssbo_atomic_swap:
+   case nir_intrinsic_store_global:
+   case nir_intrinsic_global_atomic:
+   case nir_intrinsic_global_atomic_swap:
+   case nir_intrinsic_image_deref_store:
+   case nir_intrinsic_image_deref_atomic:
+   case nir_intrinsic_image_deref_atomic_swap:
+   case nir_intrinsic_image_store:
+   case nir_intrinsic_image_atomic:
+   case nir_intrinsic_image_atomic_swap:
+   case nir_intrinsic_bindless_image_store:
+   case nir_intrinsic_bindless_image_atomic:
+   case nir_intrinsic_bindless_image_atomic_swap:
+      return true;
+   default:
+      return false;
+   }
+}
+
+/* LOCAL (Valkyrie, RP4-93): the rasterization shader runs the GS body once
+ * per output vertex: its memory side effects (stores, atomics) only run for
+ * output vertex 0 of stream 0, so they happen once per GS invocation (as
+ * the CTS counts them, e.g. tessellation.invariance's atomicAdd capture).
+ * The main GS has them stripped; the count shader keeps them only when there
+ * is no rasterization shader. */
+static void
+guard_gs_side_effects(nir_shader *shader, nir_def *output_id, nir_def *stream)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(shader);
+   nir_builder b = nir_builder_create(impl);
+
+   /* Collect first: the wrapped instructions land in new blocks. */
+   struct util_dynarray list = UTIL_DYNARRAY_INIT;
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_intrinsic &&
+             is_gs_side_effect(nir_instr_as_intrinsic(instr)))
+            util_dynarray_append(&list, instr);
+      }
+   }
+
+   util_dynarray_foreach(&list, nir_instr *, pinstr) {
+      nir_instr *instr = *pinstr;
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+
+      const bool has_dest = nir_intrinsic_infos[intr->intrinsic].has_dest;
+      b.cursor = nir_before_instr(instr);
+      nir_def *undef = has_dest ? nir_undef(&b, intr->def.num_components,
+                                            intr->def.bit_size)
+                                : NULL;
+      nir_def *first_lane = nir_iand(&b, nir_ieq_imm(&b, output_id, 0),
+                                     nir_ieq_imm(&b, stream, 0));
+      nir_instr_remove(instr);
+      nir_push_if(&b, first_lane);
+      nir_builder_instr_insert(&b, instr);
+      nir_pop_if(&b, NULL);
+      if (has_dest) {
+         nir_def *phi = nir_if_phi(&b, &intr->def, undef);
+         nir_foreach_use_including_if_safe(use, &intr->def) {
+            if (!nir_src_is_if(use) && nir_src_use_instr(use) ==
+                                          nir_def_instr(phi))
+               continue;
+            nir_src_rewrite(use, phi);
+         }
+      }
+   }
+
+   nir_progress(list.size != 0, impl, nir_metadata_none);
+   util_dynarray_fini(&list);
 }
 
 /*
@@ -918,6 +1019,10 @@ create_gs_rast_shader(const nir_shader *gs, const struct lower_gs_state *state)
 
       nir_lower_default_point_size(shader);
    }
+
+   /* output_id and stream are computed at the top of the shader. */
+   if (shader->info.writes_memory)
+      guard_gs_side_effects(shader, rs.output_id, rs.stream);
 
    return shader;
 }
