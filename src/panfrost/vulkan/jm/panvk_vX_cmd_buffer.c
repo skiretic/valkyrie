@@ -1190,6 +1190,10 @@ panvk_per_arch(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
 
 #if PAN_ARCH == 9
+   /* LOCAL (Valkyrie, RP4-93): a barrier ends a run of tessellation draws
+    * (no compute stage moves before work it may depend on). */
+   if (cmdbuf->cur_batch)
+      cmdbuf->cur_batch->jm_tess_run = false;
    /* LOCAL (Valkyrie, valkyrie-perf2): between two passes that may merge. */
    if (cmdbuf->state.jm_merge.open && !PANVK_DEBUG(NO_COPY_MERGE)) {
       bool after = cmdbuf->state.jm_merge.copy_done &&
@@ -1304,6 +1308,9 @@ panvk_reset_cmdbuf(struct vk_command_buffer *vk_cmdbuf,
    struct panvk_cmd_buffer *cmdbuf =
       container_of(vk_cmdbuf, struct panvk_cmd_buffer, vk);
 
+#if PAN_ARCH == 9
+   panvk_per_arch(cmd_jm_tess_feedback)(cmdbuf);
+#endif
    vk_command_buffer_reset(&cmdbuf->vk);
 
    list_for_each_entry_safe(struct panvk_batch, batch, &cmdbuf->batches, node) {
@@ -1332,6 +1339,11 @@ panvk_destroy_cmdbuf(struct vk_command_buffer *vk_cmdbuf)
    struct panvk_cmd_buffer *cmdbuf =
       container_of(vk_cmdbuf, struct panvk_cmd_buffer, vk);
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+
+#if PAN_ARCH == 9
+   panvk_per_arch(cmd_jm_tess_feedback)(cmdbuf);
+   util_dynarray_fini(&cmdbuf->jm_tess_feedback);
+#endif
 
    list_for_each_entry_safe(struct panvk_batch, batch, &cmdbuf->batches, node) {
       list_del(&batch->node);

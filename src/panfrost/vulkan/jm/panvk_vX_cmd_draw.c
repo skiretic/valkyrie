@@ -86,6 +86,10 @@ struct panvk_draw_data {
     * its rasterization draw, which prepare_draw() charges to the batch's
     * tiler heap budget instead of the API draw's (0 = nothing to charge). */
    uint64_t jm_rast_vertices;
+
+   /* LOCAL (Valkyrie, RP4-93): estimated indices of a direct tessellation
+    * draw, charged to the batch by prepare_draw() (0 = none). */
+   uint64_t jm_tess_idx_est;
 #endif
    union {
       uint64_t psiz;
@@ -2088,6 +2092,23 @@ jm_poly_budget(const struct panvk_cmd_buffer *cmdbuf)
    return dev->poly_heap.buffer->bo->size / 4 * 3;
 }
 
+/* LOCAL (Valkyrie, RP4-93): tiler heap bytes charged per tessellated index
+ * (VALK_TESS_BPI overrides it, for measurements) and the indices a batch's
+ * tessellation draws may emit: half the batch's tiler heap budget (the
+ * share charged once, see panvk_batch::jm_tess_reserved). */
+#define JM_TESS_TILER_B_PER_INDEX 64
+
+static uint64_t
+jm_tess_max_indices(const struct panvk_cmd_buffer *cmdbuf)
+{
+   static int bpi = -1;
+   if (bpi < 0) {
+      const char *e = getenv("VALK_TESS_BPI");
+      bpi = e ? MAX2(atoi(e), 1) : JM_TESS_TILER_B_PER_INDEX;
+   }
+   return jm_heap_budget(cmdbuf) / 2 / bpi;
+}
+
 /* Whether a draw can be cut into instance ranges: a per-instance attribute
  * with a divisor other than 1 reads element firstInstance +
  * (instance - firstInstance) / divisor, which a new firstInstance changes. */
@@ -3129,6 +3150,19 @@ prepare_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
          batch = panvk_per_arch(cmd_open_batch)(cmdbuf);
       }
       batch->jm_poly_est += draw->jm_poly_est;
+   }
+
+   /* LOCAL (Valkyrie, RP4-93): the same for the tessellated indices of
+    * direct tessellation draws, so the GPU-side cap of the prefix sum
+    * (jm_tess_heap_limit()) does not drop draws. */
+   if (draw->jm_tess_idx_est) {
+      if (batch->jm_tess_indices &&
+          batch->jm_tess_indices + draw->jm_tess_idx_est >
+             jm_tess_max_indices(cmdbuf)) {
+         panvk_per_arch(cmd_close_batch)(cmdbuf);
+         batch = panvk_per_arch(cmd_open_batch)(cmdbuf);
+      }
+      batch->jm_tess_indices += draw->jm_tess_idx_est;
    }
 
    /* LOCAL (Valkyrie, valkyrie-60): record the draw in the batch it lands
@@ -4848,8 +4882,6 @@ jm_draw_gs_indirect(struct panvk_cmd_buffer *cmdbuf,
  * the GPU through the poly heap bottom (jm_tess_heap_limit()), at
  * JM_TESS_TILER_B_PER_INDEX tiler heap bytes per index (VALK_TESS_BPI
  * overrides it, for measurements). */
-#define JM_TESS_TILER_B_PER_INDEX 64
-
 static uint64_t
 jm_tess_reserve_B(const struct panvk_cmd_buffer *cmdbuf)
 {
@@ -4869,15 +4901,165 @@ jm_tess_rast_vertices(const struct panvk_cmd_buffer *cmdbuf)
 static uint32_t
 jm_tess_heap_limit(const struct panvk_cmd_buffer *cmdbuf, uint64_t heap_size)
 {
-   static int bpi = -1;
-   if (bpi < 0) {
-      const char *e = getenv("VALK_TESS_BPI");
-      bpi = e ? MAX2(atoi(e), 1) : JM_TESS_TILER_B_PER_INDEX;
-   }
-   const uint64_t indices = jm_tess_reserve_B(cmdbuf) / bpi;
+   const uint64_t indices = jm_tess_max_indices(cmdbuf);
    return MIN2(indices * 12 + (1u << 20), MIN2(heap_size, UINT32_MAX));
 }
 
+
+/* LOCAL (Valkyrie, RP4-93): indices per patch (x16) seen for a TCS, learnt
+ * from the draws' prefix sums (cmd_jm_tess_feedback()), to estimate a direct
+ * draw's output before it runs. Keyed by the TCS shader pointer (never
+ * dereferenced: a reused address only inherits an estimate). */
+#define JM_TESS_STATS 64
+#define JM_TESS_DEFAULT_IPP 96
+
+struct jm_tess_feedback {
+   uint32_t *out_draws;
+   uintptr_t key;
+   uint32_t patches;
+};
+
+static struct {
+   uintptr_t key;
+   uint32_t ipp_x16;
+} jm_tess_stats[JM_TESS_STATS];
+static simple_mtx_t jm_tess_stats_lock = SIMPLE_MTX_INITIALIZER;
+
+static unsigned
+jm_tess_stats_slot(uintptr_t key)
+{
+   return (unsigned)((key >> 4) ^ (key >> 12)) % JM_TESS_STATS;
+}
+
+/* Estimated indices of a direct tessellation draw of patches patches. */
+static uint64_t
+jm_tess_draw_indices(uintptr_t key, uint64_t patches)
+{
+   simple_mtx_lock(&jm_tess_stats_lock);
+   const unsigned i = jm_tess_stats_slot(key);
+   const uint32_t ipp_x16 = jm_tess_stats[i].key == key
+                               ? jm_tess_stats[i].ipp_x16
+                               : JM_TESS_DEFAULT_IPP * 16;
+   simple_mtx_unlock(&jm_tess_stats_lock);
+   /* 25% over what was seen. */
+   return MAX2(patches * ipp_x16 * 5 / 64, 1);
+}
+
+void
+panvk_per_arch(cmd_jm_tess_feedback)(struct panvk_cmd_buffer *cmdbuf)
+{
+   simple_mtx_lock(&jm_tess_stats_lock);
+   util_dynarray_foreach(&cmdbuf->jm_tess_feedback, struct jm_tess_feedback,
+                         f) {
+      const uint32_t asked = f->out_draws[5];
+      if (asked == UINT32_MAX || !f->patches)
+         continue; /* not executed */
+      const uint32_t ipp_x16 =
+         (uint32_t)MIN2((uint64_t)asked * 16 / f->patches, UINT32_MAX / 2);
+      const unsigned i = jm_tess_stats_slot(f->key);
+      if (jm_tess_stats[i].key != f->key) {
+         jm_tess_stats[i].key = f->key;
+         jm_tess_stats[i].ipp_x16 = ipp_x16;
+      } else {
+         /* Follow increases at once, decreases slowly. */
+         const uint32_t old = jm_tess_stats[i].ipp_x16;
+         jm_tess_stats[i].ipp_x16 = MAX2(ipp_x16, old - old / 8);
+      }
+   }
+   simple_mtx_unlock(&jm_tess_stats_lock);
+   util_dynarray_clear(&cmdbuf->jm_tess_feedback);
+}
+
+/* LOCAL (Valkyrie, RP4-93): stages of a tessellation draw moved to the
+ * front of its run (panvk_batch::jm_tess_pt). The JM job manager starts
+ * the chain's jobs in order and waits for a job's dependencies before
+ * starting it, so the stages of one draw (each waiting on the one before)
+ * left the GPU mostly idle. Stage-major order lets every draw's stage s run
+ * together. The compute stages only touch their own draw's buffers and
+ * allocate from the poly heap with atomics; the rasterization (and GS) jobs
+ * stay at the end in API order. VALK_TESS_NO_HOIST=1 turns it off. */
+enum jm_tess_stage {
+   JM_TESS_STAGE_SETUP,
+   JM_TESS_STAGE_VS,
+   JM_TESS_STAGE_TCS,
+   JM_TESS_STAGE_COUNT,
+   JM_TESS_STAGE_PREFIX,
+   JM_TESS_STAGE_WITH_COUNTS,
+   JM_TESS_STAGES,
+};
+
+static bool
+jm_tess_hoist_enabled(void)
+{
+   static int on = -1;
+   if (on < 0)
+      on = !debug_get_bool_option("VALK_TESS_NO_HOIST", false);
+   return on;
+}
+
+static uint64_t
+jm_job_next(const struct mali_job_header_packed *h)
+{
+   return h->opaque[6] | ((uint64_t)h->opaque[7] << 32);
+}
+
+static void
+jm_job_set_next(struct mali_job_header_packed *h, uint64_t next)
+{
+   h->opaque[6] = next;
+   h->opaque[7] = next >> 32;
+}
+
+/* Start a run, unless one is open in the batch. Jobs other work appended
+ * since the previous tessellation draw (draws of other pipelines and their
+ * helper jobs) stay where they are: the compute stages moved before them
+ * only read this draw's own buffers, the API's vertex, index, uniform and
+ * storage data (which nothing in the batch may write without a pipeline
+ * barrier, and a barrier ends the run) and allocate from the poly heap with
+ * atomics. restart = the draw waits on a job of this batch (first_dep),
+ * which must stay before its stages. */
+static void
+jm_tess_run_begin(struct panvk_cmd_buffer *cmdbuf, bool restart)
+{
+   struct panvk_batch *batch = cmdbuf->cur_batch;
+   void *tail = batch->vtc_jc.prev_job;
+
+   if (batch->jm_tess_run && !restart)
+      return;
+   for (unsigned s = 0; s < JM_TESS_STAGES; s++)
+      batch->jm_tess_pt[s] = tail;
+   batch->jm_tess_run = true;
+}
+
+/* Move the jobs appended since old_tail (one stage of the current draw) to
+ * the end of stage's region of the run. */
+static void
+jm_tess_hoist(struct panvk_cmd_buffer *cmdbuf, enum jm_tess_stage stage,
+              void *old_tail_)
+{
+   struct panvk_batch *batch = cmdbuf->cur_batch;
+   struct pan_jc *jc = &batch->vtc_jc;
+   struct mali_job_header_packed *old_tail = old_tail_;
+   struct mali_job_header_packed *seg_last = jc->prev_job;
+   struct mali_job_header_packed *at = batch->jm_tess_pt[stage];
+
+   if (!old_tail || !at || seg_last == old_tail)
+      return;
+
+   if (jm_tess_hoist_enabled() && at != old_tail) {
+      const uint64_t seg_first = jm_job_next(old_tail);
+      jm_job_set_next(old_tail, 0);
+      jm_job_set_next(seg_last, jm_job_next(at));
+      jm_job_set_next(at, seg_first);
+      jc->prev_job = old_tail;
+   }
+
+   /* Later stages with an empty region end where this one did. */
+   for (unsigned t = stage; t < JM_TESS_STAGES; t++) {
+      if (batch->jm_tess_pt[t] == at)
+         batch->jm_tess_pt[t] = seg_last;
+   }
+}
 
 static void
 jm_tess_launch_kernels(struct panvk_cmd_buffer *cmdbuf,
@@ -4893,6 +5075,7 @@ jm_tess_launch_kernels(struct panvk_cmd_buffer *cmdbuf,
          pass == 0 ? POLY_TESS_MODE_COUNT : POLY_TESS_MODE_WITH_COUNTS;
       const struct panlib_precomp_grid grid =
          panlib_1d_with_jm_deps(groups, *dep, 0);
+      void *tail = batch->vtc_jc.prev_job;
 
       if (ti.mode == TESS_PRIMITIVE_ISOLINES) {
          const struct panlib_tess_isoline_args a = {.p = tp_addr,
@@ -4908,15 +5091,25 @@ jm_tess_launch_kernels(struct panvk_cmd_buffer *cmdbuf,
          panlib_tess_tri_struct(&ctx, grid, PANLIB_BARRIER_NONE, a, mode);
       }
       *dep = batch->vtc_jc.job_index;
+      jm_tess_hoist(cmdbuf,
+                    pass == 0 ? JM_TESS_STAGE_COUNT
+                              : JM_TESS_STAGE_WITH_COUNTS,
+                    tail);
 
       if (pass == 0) {
          const struct panlib_jm_prefix_sum_tess_args a = {
             .p = tp_addr,
             .heap_limit = heap_limit,
          };
+         tail = batch->vtc_jc.prev_job;
+         /* Hoisted prefix sums would run side by side (see
+          * panvk_batch::jm_tess_prefix_job). */
          panlib_jm_prefix_sum_tess_struct(
-            &ctx, panlib_1d_with_jm_deps(1, *dep, 0), PANLIB_BARRIER_NONE, a);
+            &ctx, panlib_1d_with_jm_deps(1, *dep, batch->jm_tess_prefix_job),
+            PANLIB_BARRIER_NONE, a);
          *dep = batch->vtc_jc.job_index;
+         batch->jm_tess_prefix_job = *dep;
+         jm_tess_hoist(cmdbuf, JM_TESS_STAGE_PREFIX, tail);
       }
    }
 }
@@ -4964,11 +5157,22 @@ jm_draw_tess(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
       const uint64_t u = (uint64_t)in_patches * draw->info.instance.count;
       if (!u)
          return;
-      if (u >= JM_TESS_MAX_PATCHES) {
+      /* Also split a draw estimated past what a batch takes
+       * (jm_tess_max_indices()), when it has instances to split. */
+      const bool too_many_indices =
+         draw->info.instance.count > 1 &&
+         jm_tess_draw_indices((uintptr_t)tcs_shader, u) >
+            jm_tess_max_indices(cmdbuf);
+      if (u >= JM_TESS_MAX_PATCHES || too_many_indices) {
          /* The TES vertex ID is patch * POLY_TES_PATCH_ID_STRIDE + point
           * (32-bit): split the instances into draws of fewer patches. */
-         const uint32_t per_draw =
-            (JM_TESS_MAX_PATCHES - 1) / MAX2(in_patches, 1);
+         uint32_t per_draw = (JM_TESS_MAX_PATCHES - 1) / MAX2(in_patches, 1);
+         if (too_many_indices) {
+            const uint64_t per_instance =
+               jm_tess_draw_indices((uintptr_t)tcs_shader, in_patches);
+            per_draw = MIN2(per_draw, MAX2(jm_tess_max_indices(cmdbuf) /
+                                              per_instance, 1));
+         }
          if (!per_draw) {
             mesa_logw_once("panvk/v9: tessellation draw of %u patches per "
                            "instance skipped (max %u)",
@@ -5062,11 +5266,22 @@ jm_draw_tess(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
                           VK_TESSELLATION_DOMAIN_ORIGIN_LOWER_LEFT);
    }
 
-   struct pan_ptr out_draws = panvk_cmd_alloc_dev_mem(cmdbuf, desc, 20, 4);
+   struct pan_ptr out_draws = panvk_cmd_alloc_dev_mem(cmdbuf, desc, 24, 4);
    if (!out_draws.gpu)
       return;
    memset(out_draws.cpu, 0, 20);
+   ((uint32_t *)out_draws.cpu)[5] = UINT32_MAX;
    tp->out_draws = out_draws.gpu;
+   if (!indirect) {
+      util_dynarray_append(&cmdbuf->jm_tess_feedback,
+                           ((struct jm_tess_feedback){
+                              .out_draws = out_draws.cpu,
+                              .key = (uintptr_t)tcs_shader,
+                              .patches = unrolled,
+                           }));
+      draw->jm_tess_idx_est =
+         jm_tess_draw_indices((uintptr_t)tcs_shader, unrolled);
+   }
 
    if (!indirect) {
       const uint64_t tcs_B = (uint64_t)unrolled * tp->tcs_stride_el * 4;
@@ -5120,6 +5335,9 @@ jm_draw_tess(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
       vk_command_buffer_set_error(&cmdbuf->vk, result);
       return;
    }
+   jm_tess_run_begin(cmdbuf, draw->jm_first_dep &&
+                                draw->jm_first_dep_batch == batch);
+   void *tail;
 
    if (indirect) {
       static const uint32_t no_grid[3] = {1, 1, 1};
@@ -5201,20 +5419,28 @@ jm_draw_tess(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
       if (draw->jm_first_dep_batch && draw->jm_first_dep_batch != batch)
          batch->no_frag_dep = false;
       struct panvk_precomp_ctx ctx = panvk_per_arch(precomp_cs)(cmdbuf);
+      tail = batch->vtc_jc.prev_job;
       panlib_jm_tess_setup_indirect_struct(
          &ctx, panlib_1d_with_jm_deps(1, dep, first_dep),
          PANLIB_BARRIER_JM_SUPPRESS_PREFETCH, setup);
       dep = batch->vtc_jc.job_index;
+      /* A first_dep in this batch started a new run after it
+       * (jm_tess_run_begin()), so the setup can move too. */
+      jm_tess_hoist(cmdbuf, JM_TESS_STAGE_SETUP, tail);
 
       if (vs_job.gpu) {
          util_dynarray_append(&batch->jobs, vs_job.cpu);
+         tail = batch->vtc_jc.prev_job;
          dep = pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_NOT_STARTED,
                               false, false, dep, 0, &vs_job, false);
+         jm_tess_hoist(cmdbuf, JM_TESS_STAGE_VS, tail);
       }
       if (tcs_job.gpu) {
          util_dynarray_append(&batch->jobs, tcs_job.cpu);
+         tail = batch->vtc_jc.prev_job;
          dep = pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_NOT_STARTED,
                               false, false, dep, 0, &tcs_job, false);
+         jm_tess_hoist(cmdbuf, JM_TESS_STAGE_TCS, tail);
       }
    } else {
       const uint32_t vs_grid[3] = {draw->info.vertex.count,
@@ -5224,14 +5450,18 @@ jm_draw_tess(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
          draw->info.instance.count, 1};
 
       if (vs->bin_size) {
+         tail = batch->vtc_jc.prev_job;
          dep = jm_launch_gfx_cs(cmdbuf, vs, &gfx->vs.desc, vs_grid, dep);
          if (!dep)
             return;
+         jm_tess_hoist(cmdbuf, JM_TESS_STAGE_VS, tail);
       }
       if (tcs->bin_size) {
+         tail = batch->vtc_jc.prev_job;
          dep = jm_launch_gfx_cs(cmdbuf, tcs, &gfx->tcs.desc, tcs_grid, dep);
          if (!dep)
             return;
+         jm_tess_hoist(cmdbuf, JM_TESS_STAGE_TCS, tail);
       }
    }
 

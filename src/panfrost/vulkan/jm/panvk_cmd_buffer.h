@@ -100,6 +100,21 @@ struct panvk_batch {
     * tessellator output is only bounded on the GPU, see
     * panlib_jm_prefix_sum_tess()). */
    bool jm_tess_reserved;
+   /* LOCAL (Valkyrie, RP4-93): CPU estimate of the indices the batch's
+    * direct tessellation draws emit (jm_tess_draw_indices()); a draw that
+    * would take it past jm_tess_max_indices() closes the batch first. */
+   uint64_t jm_tess_indices;
+   /* LOCAL (Valkyrie, RP4-93): the tessellation draws of a "run" (the
+    * batch's draws since the run began, see jm_tess_run_begin(); a pipeline
+    * barrier ends it) have their compute stages moved stage by stage to the
+    * front of the run, so the stages of many draws run side by side
+    * (jm_tess_hoist()). jm_tess_pt[s] = last job (CPU header) of stage s's
+    * region. */
+   void *jm_tess_pt[6];
+   bool jm_tess_run;
+   /* The batch's last panlib_jm_prefix_sum_tess job, which the next one
+    * waits on: they share the batch's workgroup local storage. */
+   unsigned jm_tess_prefix_job;
 };
 
 enum panvk_cmd_event_op_type {
@@ -123,6 +138,12 @@ struct panvk_cmd_buffer {
    /* LOCAL (Valkyrie): bit N set = a batch uses device->shared_tls.bos[N],
     * which the submit path then lists. */
    uint32_t shared_tls_mask;
+
+   /* LOCAL (Valkyrie, RP4-93): the direct tessellation draws recorded, read
+    * back when the command buffer is reset or destroyed (the GPU is done
+    * with it then) to learn each TCS's indices per patch, see
+    * cmd_jm_tess_feedback(). */
+   struct util_dynarray jm_tess_feedback;
    struct list_head batches;
    struct list_head push_sets;
    struct panvk_batch *cur_batch;
@@ -307,6 +328,10 @@ struct panvk_batch *
    panvk_per_arch(cmd_open_batch)(struct panvk_cmd_buffer *cmdbuf);
 
 void panvk_per_arch(cmd_close_batch)(struct panvk_cmd_buffer *cmdbuf);
+
+#if PAN_ARCH == 9
+void panvk_per_arch(cmd_jm_tess_feedback)(struct panvk_cmd_buffer *cmdbuf);
+#endif
 
 #if PAN_ARCH == 9
 /* LOCAL (Valkyrie, valkyrie-perf2): CmdCopyMemoryKHR around vk_meta: put

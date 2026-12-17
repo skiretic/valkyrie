@@ -720,6 +720,9 @@ panlib_jm_prefix_sum_tess(global struct poly_tess_params *p,
 
    /* acc is the total here (the last chunk ends at n). */
    global uint32_t *desc = p->out_draws;
+   /* LOCAL (Valkyrie, RP4-93): the indices asked for, dropped or not, read
+    * back by the CPU (cmd_jm_tess_feedback()). */
+   desc[5] = (uint)min(acc, (ulong)0xfffffffe);
    uint offs = 0;
    bool ok = n > 0 && acc > 0 && acc <= 0x3fffffff;
    if (ok) {
