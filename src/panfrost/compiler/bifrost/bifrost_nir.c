@@ -730,6 +730,415 @@ nir_shader_has_local_variables(const nir_shader *nir)
 
 static bool pan_nir_lower_buf_image_access(nir_shader *nir, unsigned arch);
 
+/* LOCAL (Valkyrie, RP4-93): nir_lower_scratch_to_var() backs all of scratch
+ * with one array, so a single dynamically indexed access (the tessellator's
+ * per-edge state, indexed by the edge loop counter) keeps every word of it in
+ * scratch, constant-offset ones included: 1.8 KiB of TLS per thread for the
+ * libpan tessellator, whose scratch traffic made it ~20x slower than its
+ * counting pass. Split it instead: the words only accessed at constant
+ * offsets go to an array with only direct access (promoted to SSA), and each
+ * range the dynamic accesses can reach gets its own array (small ones become
+ * if/else trees). The ranges come from a bounds walk of the offset, with loop
+ * induction variables bounded by the loop's trip count. */
+#define BI_SCRATCH_UNB UINT64_MAX
+
+/* Constant-offset scratch stores, for the bounds of a value loaded back
+ * (an index kept in scratch). NULL stores = some store has a dynamic offset,
+ * so a loaded value is unbounded. */
+struct bi_scratch_stores {
+   nir_intrinsic_instr **stores;
+   unsigned count;
+};
+
+static void bi_scratch_bounds_(const struct bi_scratch_stores *st, nir_scalar s,
+                               uint64_t *lo, uint64_t *hi, unsigned depth);
+
+#define bi_scratch_bounds(s, lo, hi, depth)                                    \
+   bi_scratch_bounds_(st, s, lo, hi, depth)
+
+static void
+bi_scratch_bounds_(const struct bi_scratch_stores *st, nir_scalar s,
+                   uint64_t *lo, uint64_t *hi, unsigned depth)
+{
+   *lo = 0;
+   *hi = BI_SCRATCH_UNB;
+   if (depth > 24)
+      return;
+
+   if (nir_scalar_is_const(s)) {
+      /* The low word: a 62-bit generic address has its tag in the high one
+       * (the high word of a 62-bit generic scratch address is a tag). */
+      *lo = *hi = (uint32_t)nir_scalar_as_uint(s);
+      return;
+   }
+
+   nir_instr *instr = nir_def_instr(s.def);
+   if (instr->type == nir_instr_type_phi) {
+      nir_block *block = instr->block;
+      nir_cf_node *parent = block->cf_node.parent;
+      if (parent && parent->type == nir_cf_node_loop &&
+          nir_loop_first_block(nir_cf_node_as_loop(parent)) == block) {
+         nir_loop *loop = nir_cf_node_as_loop(parent);
+         if (!loop->info || loop->info->complex_loop ||
+             !loop->info->max_trip_count || !loop->info->induction_vars)
+            return;
+         struct hash_entry *e =
+            _mesa_hash_table_search(loop->info->induction_vars, s.def);
+         if (!e)
+            return;
+         nir_loop_induction_variable *iv = e->data;
+         if (iv->basis != s.def || !iv->init_src || !iv->update_src ||
+             !nir_src_is_const(*iv->init_src) ||
+             !nir_src_is_const(iv->update_src->src))
+            return;
+         nir_alu_instr *upd = nir_def_as_alu(iv->def);
+         if (upd->op != nir_op_iadd)
+            return;
+         int64_t init = nir_src_as_int(*iv->init_src);
+         int64_t step = nir_src_as_int(iv->update_src->src);
+         if (init < 0 || step <= 0 || step > (1 << 16))
+            return;
+         *lo = init;
+         *hi = init + (uint64_t)step * loop->info->max_trip_count;
+         return;
+      }
+
+      /* An if/else merge: the union of its sources. */
+      uint64_t l = BI_SCRATCH_UNB, h = 0;
+      nir_foreach_phi_src(src, nir_def_as_phi(s.def)) {
+         uint64_t sl, sh;
+         bi_scratch_bounds(nir_get_scalar(src->src.ssa, s.comp), &sl, &sh,
+                           depth + 1);
+         l = MIN2(l, sl);
+         h = MAX2(h, sh);
+      }
+      *lo = l;
+      *hi = h;
+      return;
+   }
+
+   if (instr->type == nir_instr_type_intrinsic &&
+       nir_instr_as_intrinsic(instr)->intrinsic ==
+          nir_intrinsic_load_scratch) {
+      nir_intrinsic_instr *ld = nir_instr_as_intrinsic(instr);
+      if (!st || !st->stores || !nir_src_is_const(ld->src[0]) ||
+          ld->def.bit_size != 32)
+         return;
+      const uint64_t w = nir_src_as_uint(ld->src[0]);
+      uint64_t l = BI_SCRATCH_UNB, h = 0;
+      bool any = false;
+      for (unsigned i = 0; i < st->count; i++) {
+         nir_intrinsic_instr *sti = st->stores[i];
+         if (nir_src_as_uint(sti->src[1]) != w)
+            continue;
+         uint64_t sl, sh;
+         bi_scratch_bounds(nir_get_scalar(sti->src[0].ssa, 0), &sl, &sh,
+                           depth + 4);
+         l = MIN2(l, sl);
+         h = MAX2(h, sh);
+         any = true;
+      }
+      if (!any)
+         return;
+      *lo = l;
+      *hi = h;
+      return;
+   }
+
+   if (instr->type != nir_instr_type_alu)
+      return;
+
+   nir_alu_instr *alu = nir_def_as_alu(s.def);
+   uint64_t l0, h0, l1 = 0, h1 = 0;
+   const unsigned n = nir_op_infos[alu->op].num_inputs;
+   if (alu->op == nir_op_bcsel) {
+      uint64_t l2, h2;
+      bi_scratch_bounds(nir_scalar_chase_alu_src(s, 1), &l1, &h1, depth + 1);
+      bi_scratch_bounds(nir_scalar_chase_alu_src(s, 2), &l2, &h2, depth + 1);
+      *lo = MIN2(l1, l2);
+      *hi = MAX2(h1, h2);
+      return;
+   }
+   bi_scratch_bounds(nir_scalar_chase_alu_src(s, 0), &l0, &h0, depth + 1);
+   if (n > 1)
+      bi_scratch_bounds(nir_scalar_chase_alu_src(s, 1), &l1, &h1, depth + 1);
+   const bool c1 = n > 1 && l1 == h1;
+
+   switch (alu->op) {
+   case nir_op_mov:
+   case nir_op_u2u64:
+   case nir_op_u2u32:
+      if (alu->op == nir_op_u2u32 && h0 > UINT32_MAX)
+         return;
+      *lo = l0;
+      *hi = h0;
+      return;
+   case nir_op_i2i64:
+      if (h0 > INT32_MAX)
+         return;
+      *lo = l0;
+      *hi = h0;
+      return;
+   case nir_op_pack_64_2x32_split:
+      /* The high word of a 62-bit generic scratch address is its tag:
+       * the accesses only use the low word (the high word of a 62-bit generic scratch address is a tag). */
+      if (l1 != h1)
+         return;
+      *lo = l0;
+      *hi = h0;
+      return;
+   case nir_op_iadd:
+      if (h0 == BI_SCRATCH_UNB || h1 == BI_SCRATCH_UNB ||
+          h0 + h1 < h0 || h0 + h1 > UINT32_MAX)
+         return;
+      *lo = l0 + l1;
+      *hi = h0 + h1;
+      return;
+   case nir_op_ishl:
+      if (!c1 || l1 > 16 || h0 > (UINT32_MAX >> l1))
+         return;
+      *lo = l0 << l1;
+      *hi = h0 << l1;
+      return;
+   case nir_op_imul:
+      if (!c1 || l1 > (1 << 16) || (l1 && h0 > UINT32_MAX / l1))
+         return;
+      *lo = l0 * l1;
+      *hi = h0 * l1;
+      return;
+   case nir_op_ushr:
+      if (!c1 || l1 > 31)
+         return;
+      *lo = l0 >> l1;
+      *hi = h0 == BI_SCRATCH_UNB ? (UINT32_MAX >> l1) : (h0 >> l1);
+      return;
+   case nir_op_iand:
+      if (l0 == h0 && c1) {
+         *lo = *hi = l0 & l1;
+         return;
+      }
+      /* An alignment mask, ~(2^k - 1): monotonic. */
+      if (c1 && h0 != BI_SCRATCH_UNB && l1 <= UINT32_MAX &&
+          util_is_power_of_two_nonzero64((~l1 & UINT32_MAX) + 1)) {
+         *lo = l0 & l1;
+         *hi = h0 & l1;
+         return;
+      }
+      *lo = 0;
+      *hi = MIN2(h0, h1);
+      return;
+   case nir_op_umin:
+      *lo = MIN2(l0, l1);
+      *hi = MIN2(h0, h1);
+      return;
+   default:
+      return;
+   }
+}
+
+static nir_mem_access_size_align
+bi_scratch_scalar_cb(nir_intrinsic_op intrin, uint8_t bytes, uint8_t bit_size,
+                     uint32_t align, uint32_t align_offset,
+                     bool offset_is_const, enum gl_access_qualifier access,
+                     const void *cb_data)
+{
+   return (nir_mem_access_size_align){
+      .num_components = 1,
+      .bit_size = 32,
+      .align = 4,
+      .shift = nir_mem_access_shift_method_scalar,
+   };
+}
+
+static nir_def *
+bi_scratch_offset(nir_intrinsic_instr *intr)
+{
+   return intr->intrinsic == nir_intrinsic_store_scratch ? intr->src[1].ssa
+                                                         : intr->src[0].ssa;
+}
+
+static bool
+bi_lower_scratch_to_split_vars(nir_shader *nir)
+{
+   const unsigned words = DIV_ROUND_UP(nir->scratch_size, 4);
+   if (!words)
+      return false;
+
+   nir_lower_mem_access_bit_sizes_options opts = {
+      .modes = nir_var_shader_temp | nir_var_function_temp,
+      .callback = bi_scratch_scalar_cb,
+   };
+   NIR_PASS(_, nir, nir_lower_mem_access_bit_sizes, &opts);
+   /* The byte accesses it split leave iand(const, ~3) offsets. */
+   NIR_PASS(_, nir, nir_opt_constant_folding);
+
+   nir_foreach_function_impl(impl, nir) {
+      nir_metadata_require(impl, nir_metadata_loop_analysis, nir_var_all,
+                           false);
+
+      struct util_dynarray stl = UTIL_DYNARRAY_INIT;
+      bool dyn_store = false;
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic ||
+                nir_instr_as_intrinsic(instr)->intrinsic !=
+                   nir_intrinsic_store_scratch)
+               continue;
+            nir_intrinsic_instr *sti = nir_instr_as_intrinsic(instr);
+            if (nir_src_is_const(sti->src[1]))
+               util_dynarray_append(&stl, sti);
+            else
+               dyn_store = true;
+         }
+      }
+      struct bi_scratch_stores stores = {
+         .stores = dyn_store ? NULL : stl.data,
+         .count = util_dynarray_num_elements(&stl, nir_intrinsic_instr *),
+      };
+      const struct bi_scratch_stores *st = &stores;
+      struct hash_table *lw_ht = _mesa_pointer_hash_table_create(NULL);
+
+      /* Word ranges of the dynamic accesses, merged into regions. */
+      unsigned *rstart = calloc(words + 1, sizeof(unsigned));
+      int *region = malloc(words * sizeof(int));
+      bool *dyn = calloc(words, sizeof(bool));
+      for (unsigned w = 0; w < words; w++)
+         region[w] = -1;
+
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_load_scratch &&
+                intr->intrinsic != nir_intrinsic_store_scratch)
+               continue;
+            nir_def *off = bi_scratch_offset(intr);
+            if (nir_src_is_const(nir_src_for_ssa(off)))
+               continue;
+            uint64_t lo, hi;
+            bi_scratch_bounds(nir_get_scalar(off, 0), &lo, &hi, 0);
+            if (hi == BI_SCRATCH_UNB || lo > hi) {
+               lo = 0;
+               hi = words * 4 - 1;
+            }
+            unsigned lw = MIN2(lo / 4, words - 1);
+            unsigned hw = MIN2(hi / 4, words - 1);
+            _mesa_hash_table_insert(lw_ht, intr, (void *)(uintptr_t)(lw + 1));
+            /* Mark [lw, hw] and link it as one range: dyn[w] for w > lw
+             * means "joined to the previous word". */
+            for (unsigned w = lw; w <= hw; w++) {
+               if (w > lw)
+                  dyn[w] = true;
+               if (region[w] < 0)
+                  region[w] = 0;
+            }
+         }
+      }
+
+      /* Regions: maximal runs of covered words joined by dyn[]. */
+      unsigned nr = 0;
+      for (unsigned w = 0; w < words; w++) {
+         if (region[w] < 0)
+            continue;
+         if (w == 0 || region[w - 1] < 0 || !dyn[w]) {
+            rstart[nr] = w;
+            nr++;
+         }
+         region[w] = nr - 1;
+      }
+
+      const glsl_type *stype = glsl_array_type(glsl_uint_type(), words, 1);
+      nir_variable *svar = nir_local_variable_create(impl, stype, "scratch");
+      nir_variable **rvar = calloc(MAX2(nr, 1), sizeof(nir_variable *));
+      for (unsigned r = 0; r < nr; r++) {
+         unsigned end = r + 1 < nr ? rstart[r + 1] : words;
+         unsigned len = 0;
+         for (unsigned w = rstart[r]; w < end && region[w] == (int)r; w++)
+            len++;
+         rvar[r] = nir_local_variable_create(
+            impl, glsl_array_type(glsl_uint_type(), len, 1), "scratch_dyn");
+      }
+
+      nir_builder b = nir_builder_create(impl);
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_load_scratch &&
+                intr->intrinsic != nir_intrinsic_store_scratch)
+               continue;
+
+            b.cursor = nir_before_instr(instr);
+            nir_def *off = bi_scratch_offset(intr);
+            nir_variable *var;
+            nir_def *index;
+            if (nir_src_is_const(nir_src_for_ssa(off))) {
+               /* The low word, as above. */
+               unsigned w =
+                  MIN2((uint32_t)nir_src_as_uint(nir_src_for_ssa(off)) / 4,
+                       words - 1);
+               if (region[w] >= 0) {
+                  var = rvar[region[w]];
+                  index = nir_imm_intN_t(&b, w - rstart[region[w]],
+                                         nir_get_ptr_bitsize(nir));
+               } else {
+                  var = svar;
+                  index = nir_imm_intN_t(&b, w, nir_get_ptr_bitsize(nir));
+               }
+            } else {
+               struct hash_entry *he = _mesa_hash_table_search(lw_ht, intr);
+               assert(he);
+               const unsigned lw = (uintptr_t)he->data - 1;
+               const unsigned r = region[lw];
+               assert(region[lw] >= 0);
+               var = rvar[r];
+               /* The low word only: a 62-bit generic address keeps its
+                * tag in the high word, which would break the if/else
+                * trees' compares. */
+               index = nir_u2u32(&b, nir_udiv_aligned_4(&b, off));
+               if (rstart[r])
+                  index = nir_iadd_imm(&b, index, -(int64_t)rstart[r]);
+               index = nir_u2uN(&b, index, nir_get_ptr_bitsize(nir));
+            }
+
+            if (intr->intrinsic == nir_intrinsic_store_scratch) {
+               nir_store_array_var(&b, var, index, intr->src[0].ssa,
+                                   nir_component_mask(1));
+            } else {
+               nir_def_rewrite_uses(&intr->def,
+                                    nir_load_array_var(&b, var, index));
+            }
+            nir_instr_remove(instr);
+         }
+      }
+
+      util_dynarray_fini(&stl);
+      _mesa_hash_table_destroy(lw_ht, NULL);
+      free(rvar);
+      free(dyn);
+      free(region);
+      free(rstart);
+      nir_progress(true, impl, nir_metadata_control_flow);
+   }
+
+   nir->scratch_size = 0;
+
+   bool progress;
+   do {
+      progress = false;
+      NIR_PASS(progress, nir, nir_lower_vars_to_ssa);
+      NIR_PASS(progress, nir, nir_opt_constant_folding);
+      NIR_PASS(progress, nir, nir_opt_algebraic);
+      NIR_PASS(progress, nir, nir_opt_copy_prop);
+      NIR_PASS(progress, nir, nir_opt_cse);
+      NIR_PASS(progress, nir, nir_opt_dce);
+   } while (progress);
+
+   return true;
+}
+
 /* LOCAL (Valkyrie, RP4-93): nir_lower_scratch_to_var() indexes the variable
  * with udiv_aligned_4(offset), and the scratch offsets of the OpenCL kernels
  * (libpan, 62-bit generic pointers) are 64-bit. nir_opt_algebraic_late()
@@ -895,7 +1304,14 @@ bifrost_postprocess_nir(nir_shader *nir,
     * TODO: If you want to remove this pass, first optimize clc libpan on v9
     *       until it doesn't emit kilobytes of scratch access.
     */
-   NIR_PASS(_, nir, nir_lower_scratch_to_var);
+   /* LOCAL (Valkyrie, RP4-93): the split version for internal (libpan)
+    * shaders, see bi_lower_scratch_to_split_vars(). */
+   const bool split_scratch =
+      nir->info.internal && !getenv("VALK_NO_SCRATCH_SPLIT");
+   if (split_scratch)
+      NIR_PASS(_, nir, bi_lower_scratch_to_split_vars);
+   else
+      NIR_PASS(_, nir, nir_lower_scratch_to_var);
    NIR_PASS(_, nir, nir_shader_alu_pass, bi_lower_udiv_aligned_4_64,
             nir_metadata_control_flow, NULL);
 
@@ -906,7 +1322,7 @@ bifrost_postprocess_nir(nir_shader *nir,
        * of 8 array elements is chosen fairly arbitrarily.
        */
       NIR_PASS(_, nir, nir_lower_indirect_derefs_to_if_else_trees,
-               nir_var_function_temp, 8);
+               nir_var_function_temp, split_scratch ? 32 : 8);
 
       /* Turn the deref loads/stores we just made direct into SSA values */
       NIR_PASS(_, nir, nir_opt_constant_folding);
