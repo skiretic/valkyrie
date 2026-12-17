@@ -72,6 +72,7 @@ static const struct debug_control panvk_debug_options[] = {
    {"no_xfb", PANVK_DEBUG_NO_XFB},
    {"no_pgq", PANVK_DEBUG_NO_PGQ},
    {"dxvk", PANVK_DEBUG_DXVK},
+   {"no_dxvk", PANVK_DEBUG_NO_DXVK},
    {"no_fs_clip", PANVK_DEBUG_NO_FS_CLIP},
    {"no_clip_drop", PANVK_DEBUG_NO_CLIP_DROP},
    {NULL, 0},
@@ -139,6 +140,12 @@ panvk_debug_init_once(void)
 {
    panvk_debug =
       parse_debug_string(os_get_option("PANVK_DEBUG"), panvk_debug_options);
+   /* LOCAL (Valkyrie, RP4-90): the DXVK features are on unless
+    * PANVK_DEBUG=no_dxvk (see PANVK_DEBUG_DXVK in panvk_instance.h). */
+   if (panvk_debug & PANVK_DEBUG_NO_DXVK)
+      panvk_debug &= ~PANVK_DEBUG_DXVK;
+   else
+      panvk_debug |= PANVK_DEBUG_DXVK;
    panvk_valk_stats_on = os_get_option("VALK_STATS") != NULL;
 }
 

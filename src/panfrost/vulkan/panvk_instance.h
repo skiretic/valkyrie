@@ -59,11 +59,14 @@ enum panvk_debug_flags {
  * JM (research/windows-x86-stress.md in the rp4pro repo). Advertises what
  * DXVK requires and Mali v9 lacks: shaderClipDistance (fragment-shader
  * discard), shaderCullDistance (whole-primitive test in the fragment
- * shader), robustness2 nullDescriptor + robustBufferAccess2, and two
- * NON-CONFORMANT stand-ins: fillModeNonSolid (line/point polygons draw
- * filled) and multiViewport (viewport/scissor 0 is used for every
- * primitive). Off by default. */
+ * shader), robustness2 nullDescriptor + robustBufferAccess2,
+ * fillModeNonSolid (polygon mode passthrough GS) and multiViewport (one
+ * rasterization draw per viewport). ON by default since valkyrie-dxvk-default
+ * (set in panvk_debug_init_once()); PANVK_DEBUG=no_dxvk turns it off (the
+ * pre-RP4-90 feature set), PANVK_DEBUG=dxvk is accepted and changes nothing. */
 #define PANVK_DEBUG_DXVK (1ull << 42)
+/* LOCAL (Valkyrie, RP4-90): opt-out of the DXVK features, see above. */
+#define PANVK_DEBUG_NO_DXVK (1ull << 43)
 /* LOCAL (Valkyrie, RP4-90 perf): measurement knobs for the DXVK switch.
  * no_fs_clip skips the FS clip/cull tests (WRONG with live clip planes; an
  * upper bound of their cost). no_clip_drop keeps VS clip distances that are
