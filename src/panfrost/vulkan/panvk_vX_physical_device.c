@@ -41,11 +41,12 @@ panvk_gs_enabled(const struct panvk_instance *instance)
    return PAN_ARCH >= 10 && instance->drirc.misc.enable_gs_xfb;
 }
 
-/* LOCAL (Valkyrie, RP4-93): tessellation by compute emulation on v9 JM. */
+/* LOCAL (Valkyrie, RP4-93): tessellation by compute emulation on v9 JM,
+ * opt-in (PANVK_DEBUG=tess, see panvk_instance.h). */
 static bool
 panvk_tess_enabled(void)
 {
-   return PAN_ARCH == 9 && !PANVK_DEBUG(NO_TESS);
+   return PAN_ARCH == 9 && PANVK_DEBUG(TESS) && !PANVK_DEBUG(NO_TESS);
 }
 
 /* LOCAL (Valkyrie, RP4-90): PANVK_DEBUG=dxvk, see panvk_instance.h. */

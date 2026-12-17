@@ -73,9 +73,12 @@ enum panvk_debug_flags {
  * the constant 0 (the A side of the drop in panvk_drop_zero_clip_stores()). */
 #define PANVK_DEBUG_NO_FS_CLIP (1ull << 50)
 #define PANVK_DEBUG_NO_CLIP_DROP (1ull << 51)
-/* LOCAL (Valkyrie, RP4-93): PANVK_DEBUG=no_tess hides tessellationShader on
- * v9 JM (compute emulation, research/valkyrie-tess.md). */
+/* LOCAL (Valkyrie, RP4-93): tessellationShader on v9 JM (compute emulation,
+ * research/valkyrie-tess.md) is OFF by default: PANVK_DEBUG=tess advertises
+ * it (and the tessellation limits), which lifts DXVK from feature level 10_1
+ * to 11_0. PANVK_DEBUG=no_tess hides it even with tess set. */
 #define PANVK_DEBUG_NO_TESS (1ull << 52)
+#define PANVK_DEBUG_TESS (1ull << 53)
 
 extern uint64_t panvk_debug;
 
