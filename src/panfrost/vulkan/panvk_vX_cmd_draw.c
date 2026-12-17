@@ -976,7 +976,12 @@ panvk_per_arch(cmd_prepare_draw_sysvals)(struct panvk_cmd_buffer *cmdbuf,
          &cmdbuf->vk.dynamic_graphics_state.rs;
       const struct vk_viewport_state *vp =
          &cmdbuf->vk.dynamic_graphics_state.vp;
+#if PAN_ARCH == 9
+      /* LOCAL (Valkyrie, RP4-90): multiViewport, see jm_vp. */
+      const VkViewport *viewport = &vp->viewports[cmdbuf->state.gfx.jm_vp];
+#else
       const VkViewport *viewport = &vp->viewports[0];
+#endif
 
       /* Doing the viewport transform in the vertex shader and then depth
        * clipping with the viewport depth range gets a similar result to
@@ -1046,7 +1051,12 @@ panvk_per_arch(cmd_prepare_draw_sysvals)(struct panvk_cmd_buffer *cmdbuf,
    {
       const struct vk_dynamic_graphics_state *dyns =
          &cmdbuf->vk.dynamic_graphics_state;
+#if PAN_ARCH == 9
+      const VkViewport *viewport =
+         &dyns->vp.viewports[cmdbuf->state.gfx.jm_vp];
+#else
       const VkViewport *viewport = &dyns->vp.viewports[0];
+#endif
 
       /* Bifrost's and Valhall JM's (v9) rectangular line rasterization drops
        * 1px lines lying exactly on a pixel boundary for some line lengths
@@ -1069,6 +1079,29 @@ panvk_per_arch(cmd_prepare_draw_sysvals)(struct panvk_cmd_buffer *cmdbuf,
                      (0.5f * viewport->width) + viewport->x + bias);
       set_gfx_sysval(cmdbuf, dirty_sysvals, viewport.offset.y,
                      (0.5f * viewport->height) + viewport->y + bias);
+   }
+#endif
+
+#if PAN_ARCH == 9
+   /* LOCAL (Valkyrie, RP4-90): depth bias for the polygon mode GS. */
+   if (cmdbuf->state.gfx.gs.shader) {
+      const struct vk_rasterization_state *rs =
+         &cmdbuf->vk.dynamic_graphics_state.rs;
+      const VkFormat zf = cmdbuf->state.gfx.render.z_attachment.fmt;
+      float r = 0.0f;
+      if (zf == VK_FORMAT_D16_UNORM || zf == VK_FORMAT_D16_UNORM_S8_UINT)
+         r = 1.0f / 65536.0f;
+      else if (zf == VK_FORMAT_X8_D24_UNORM_PACK32 ||
+               zf == VK_FORMAT_D24_UNORM_S8_UINT)
+         r = 1.0f / 16777216.0f;
+      const bool on = rs->depth_bias.enable && zf != VK_FORMAT_UNDEFINED;
+      set_gfx_sysval(cmdbuf, dirty_sysvals, vs.db_constant,
+                     on ? rs->depth_bias.constant_factor : 0.0f);
+      set_gfx_sysval(cmdbuf, dirty_sysvals, vs.db_r, r);
+      set_gfx_sysval(cmdbuf, dirty_sysvals, vs.db_slope,
+                     on ? rs->depth_bias.slope_factor : 0.0f);
+      set_gfx_sysval(cmdbuf, dirty_sysvals, vs.db_clamp,
+                     on ? rs->depth_bias.clamp : 0.0f);
    }
 #endif
 

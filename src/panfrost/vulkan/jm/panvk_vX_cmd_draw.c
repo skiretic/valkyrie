@@ -485,10 +485,11 @@ prepare_vp(struct panvk_cmd_buffer *cmdbuf)
 {
    if (dyn_gfx_state_dirty(cmdbuf, VP_VIEWPORTS) ||
        dyn_gfx_state_dirty(cmdbuf, VP_SCISSORS)) {
+      /* LOCAL (Valkyrie, RP4-90): multiViewport, see jm_vp. */
       const VkViewport *viewport =
-         &cmdbuf->vk.dynamic_graphics_state.vp.viewports[0];
+         &cmdbuf->vk.dynamic_graphics_state.vp.viewports[cmdbuf->state.gfx.jm_vp];
       const VkRect2D *scissor =
-         &cmdbuf->vk.dynamic_graphics_state.vp.scissors[0];
+         &cmdbuf->vk.dynamic_graphics_state.vp.scissors[cmdbuf->state.gfx.jm_vp];
 
       pan_pack(&cmdbuf->state.gfx.scissor, SCISSOR, cfg) {
          assert(viewport->width >= 0);
@@ -2217,6 +2218,36 @@ jm_xfb_bind_gs(struct panvk_cmd_buffer *cmdbuf, enum mesa_prim prim)
                                      VK_ERROR_OUT_OF_HOST_MEMORY);
          return VK_ERROR_OUT_OF_HOST_MEMORY;
       }
+   } else if (!gs && vs) {
+      /* LOCAL (Valkyrie, RP4-90): fillModeNonSolid, see
+       * panvk_per_arch(polymode_passthrough_gs)(). One compare for FILL. */
+      const struct vk_dynamic_graphics_state *dyn =
+         &cmdbuf->vk.dynamic_graphics_state;
+      if (unlikely(dyn->rs.polygon_mode != VK_POLYGON_MODE_FILL) &&
+          u_reduced_prim(prim) == MESA_PRIM_TRIANGLES &&
+          vs->variants[PANVK_VS_VARIANT_SW].bin_size) {
+         /* Front-facing is a > 0 (CCW) or a < 0 (CW), a = window-space
+          * area; a > 0 <=> (det < 0) != (viewport y flipped). So the sign
+          * of det of a front face is negative iff CCW == !flip. */
+         const bool flip = dyn->vp.viewport_count &&
+                           dyn->vp.viewports[0].height < 0;
+         const bool ccw =
+            dyn->rs.front_face == VK_FRONT_FACE_COUNTER_CLOCKWISE;
+         const bool front_neg = ccw != flip;
+         uint8_t cull_det = 0;
+         if (dyn->rs.cull_mode & VK_CULL_MODE_FRONT_BIT)
+            cull_det |= front_neg ? 2 : 1;
+         if (dyn->rs.cull_mode & VK_CULL_MODE_BACK_BIT)
+            cull_det |= front_neg ? 1 : 2;
+         gs = panvk_per_arch(polymode_passthrough_gs)(
+            dev, vs, dyn->rs.polygon_mode == VK_POLYGON_MODE_POINT ? 2 : 1,
+            cull_det);
+         if (!gs) {
+            vk_command_buffer_set_error(&cmdbuf->vk,
+                                        VK_ERROR_OUT_OF_HOST_MEMORY);
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+         }
+      }
    }
 
    if (gfx->gs.shader != gs) {
@@ -3806,6 +3837,46 @@ jm_merge_before_draw(struct panvk_cmd_buffer *cmdbuf)
 }
 #endif
 
+#if PAN_ARCH == 9
+/* LOCAL (Valkyrie, RP4-90): multiViewport. A GS (rasterization variant)
+ * writing gl_ViewportIndex with more than one viewport: its rasterization
+ * draw is issued once per viewport, each with that viewport's transform
+ * (sysvals) and scissor, and the variant drops the primitives of the other
+ * viewports (panvk_lower_gs_viewport_select()). Returns the number of
+ * viewports to loop over, 0 = one plain draw. */
+static uint32_t
+jm_rast_viewports(struct panvk_cmd_buffer *cmdbuf)
+{
+   if (!cmdbuf->state.gfx.gs.shader ||
+       cmdbuf->vk.dynamic_graphics_state.vp.viewport_count < 2)
+      return 0;
+   const struct panvk_shader_variant *rast = get_hw_vs(cmdbuf);
+   if (!(rast->info.outputs_written & VARYING_BIT_VIEWPORT))
+      return 0;
+   return cmdbuf->vk.dynamic_graphics_state.vp.viewport_count;
+}
+
+/* Rebuild the viewport sysvals and the SCISSOR word for viewport vp; the
+ * rasterization variant keeps primitives of viewport vp_plus1 - 1 (0 = all). */
+static void
+jm_select_viewport(struct panvk_cmd_buffer *cmdbuf,
+                   const struct panvk_draw_info *info, uint32_t vp,
+                   uint32_t vp_plus1)
+{
+   cmdbuf->state.gfx.jm_vp = vp;
+   BITSET_SET(cmdbuf->vk.dynamic_graphics_state.dirty,
+              MESA_VK_DYNAMIC_VP_VIEWPORTS);
+   BITSET_SET(cmdbuf->vk.dynamic_graphics_state.dirty,
+              MESA_VK_DYNAMIC_VP_SCISSORS);
+   panvk_per_arch(cmd_prepare_draw_sysvals)(
+      cmdbuf, info, panvk_shader_only_variant(get_fs(cmdbuf)));
+   prepare_vp(cmdbuf);
+   cmdbuf->state.gfx.sysvals.vs.vp_plus1 = vp_plus1;
+   gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
+   gfx_state_set_dirty(cmdbuf, FS_PUSH_UNIFORMS);
+}
+#endif
+
 static void
 panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
 {
@@ -3950,8 +4021,19 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
                                      ? util_bitcount(view_mask)
                                      : cmdbuf->state.gfx.render.layer_count;
 
+#if PAN_ARCH == 9
+   /* LOCAL (Valkyrie, RP4-90): multiViewport, once per viewport. */
+   const uint32_t rast_vps = jm_rast_viewports(cmdbuf);
+#else
+   const uint32_t rast_vps = 0;
+#endif
    for (uint32_t i = 0; i < enabled_layer_count; i++) {
       const uint32_t layer = (view_mask != 0) ? u_bit_scan(&view_mask) : i;
+    for (uint32_t vpi = 0; vpi < MAX2(rast_vps, 1); vpi++) {
+#if PAN_ARCH == 9
+      if (rast_vps)
+         jm_select_viewport(cmdbuf, &draw->info, vpi, vpi + 1);
+#endif
       result = prepare_draw_layer(cmdbuf, draw, layer);
       if (result != VK_SUCCESS)
          return;
@@ -3984,7 +4066,13 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
          }
 #endif
       }
+    }
    }
+
+#if PAN_ARCH == 9
+   if (rast_vps)
+      jm_select_viewport(cmdbuf, &draw->info, 0, 0);
+#endif
 
    clear_dirty_after_draw(cmdbuf);
 }
@@ -4503,7 +4591,17 @@ jm_draw_gs_indirect(struct panvk_cmd_buffer *cmdbuf,
    }
 
    gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
-   jm_draw_indirect(cmdbuf, &rast_draw, dep);
+   /* LOCAL (Valkyrie, RP4-90): multiViewport, once per viewport. */
+   const uint32_t rast_vps = jm_rast_viewports(cmdbuf);
+   if (rast_vps) {
+      for (uint32_t vpi = 0; vpi < rast_vps; vpi++) {
+         jm_select_viewport(cmdbuf, &rast_draw.info, vpi, vpi + 1);
+         jm_draw_indirect(cmdbuf, &rast_draw, dep);
+      }
+      jm_select_viewport(cmdbuf, &rast_draw.info, 0, 0);
+   } else {
+      jm_draw_indirect(cmdbuf, &rast_draw, dep);
+   }
 
    /* LOCAL (Valkyrie, RP4-72): if prepare_draw() of the rasterization draw
     * opened a new batch (job-index limit), that draw reads what the GS jobs

@@ -351,12 +351,12 @@ panvk_per_arch(get_physical_device_features)(
       .drawIndirectFirstInstance = true,
       .depthClamp = true,
       .depthBiasClamp = true,
-      .fillModeNonSolid = panvk_dxvk_compat(), /* RP4-90: drawn filled */
+      .fillModeNonSolid = panvk_dxvk_compat(), /* RP4-90: polygon mode GS (no API GS) */
       .depthBounds = false,
       .wideLines = true,
       .largePoints = true,
       .alphaToOne = false,
-      .multiViewport = panvk_dxvk_compat(), /* RP4-90: viewport 0 only */
+      .multiViewport = panvk_dxvk_compat(), /* RP4-90: rast draw per viewport */
       .samplerAnisotropy = true,
       .textureCompressionETC2 = has_texture_compression_etc2(device),
       .textureCompressionASTC_LDR = has_texture_compression_astc_ldr(device),

@@ -206,6 +206,17 @@ struct panvk_graphics_sysvals {
       /* LOCAL (Valkyrie, RP4-71 M2): gl_DrawID of a v9 multi-draw indirect
        * draw (one draw per command), 0 for every other draw. */
       uint32_t draw_id;
+      /* LOCAL (Valkyrie, RP4-90): multiViewport. 0 = off; else the
+       * rasterization variant of a GS writing gl_ViewportIndex drops the
+       * primitives whose index is not vp_plus1 - 1 (the draw is issued
+       * once per viewport, see panvk_lower_gs_viewport_select()). */
+      uint32_t vp_plus1;
+      /* LOCAL (Valkyrie, RP4-90): depth bias of polygons drawn as lines or
+       * points (the hardware biases triangles only), applied by the polygon
+       * mode passthrough GS. db_r: minimum resolvable depth difference of a
+       * UNORM depth format, 0 = float format (r from the primitive's depth).
+       * constant/slope 0 when depth bias is off. */
+      float db_constant, db_r, db_slope, db_clamp;
 #endif
    } vs;
 
@@ -547,6 +558,8 @@ struct panvk_shader {
       uint8_t clip_n, cull_n;
       simple_mtx_t lock;
       struct panvk_shader *passthrough[MESA_PRIM_COUNT];
+      /* LOCAL (Valkyrie, RP4-90): polygon mode GS [line/point][cull_det]. */
+      struct panvk_shader *polymode[2][4];
    } xfb;
 
    struct panvk_shader_variant variants[];
@@ -748,5 +761,12 @@ VkResult panvk_per_arch(create_shader)(
  * (decomposed). Compiled on first use, owned by vs. NULL on error. */
 struct panvk_shader *panvk_per_arch(xfb_passthrough_gs)(
    struct panvk_device *dev, struct panvk_shader *vs, enum mesa_prim prim);
+
+/* LOCAL (Valkyrie, RP4-90): polygon mode LINE (1) / POINT (2) passthrough
+ * GS of vs for triangles, with face culling cull_det (bit 0: drop det > 0,
+ * bit 1: drop det < 0). Needs vs's SW variant. NULL on error. */
+struct panvk_shader *panvk_per_arch(polymode_passthrough_gs)(
+   struct panvk_device *dev, struct panvk_shader *vs, uint8_t polygon_mode,
+   uint8_t cull_det);
 
 #endif
