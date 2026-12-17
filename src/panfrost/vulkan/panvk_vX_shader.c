@@ -1624,6 +1624,19 @@ panvk_lower_nir_io(nir_shader *nir)
    NIR_PASS(_, nir, nir_opt_dce);
 }
 
+/* LOCAL (Valkyrie, RP4-90 perf): see panvk_shader_variant::fs.clip_only_discard. */
+static void
+panvk_fs_noclip_earlyzs(struct panvk_shader_variant *shader)
+{
+   struct pan_shader_info info = shader->info;
+   info.fs.can_discard = false;
+   info.fs.sidefx = info.writes_global;
+   shader->fs.earlyzs_lut_noclip = pan_earlyzs_analyze(&info, PAN_ARCH);
+   shader->fs.can_fpk_noclip =
+      !info.fs.writes_depth && !info.fs.writes_stencil &&
+      !info.fs.writes_coverage && !info.fs.outputs_read;
+}
+
 static VkResult
 panvk_compile_nir(struct panvk_device *dev, nir_shader *nir,
                   VkShaderCreateFlagsMESA internal_flags,
@@ -1788,6 +1801,7 @@ panvk_compile_nir(struct panvk_device *dev, nir_shader *nir,
 
    case MESA_SHADER_FRAGMENT:
       shader->fs.earlyzs_lut = pan_earlyzs_analyze(&shader->info, PAN_ARCH);
+      panvk_fs_noclip_earlyzs(shader);
       break;
 
    default:
@@ -2536,6 +2550,89 @@ panvk_split_clip_cull_io(nir_shader *nir)
             : 0;
    }
 }
+
+/* LOCAL (Valkyrie, RP4-90 perf): drop VS clip-distance slots whose every
+ * store is the constant 0. DXVK's D3D9 vertex shaders always write
+ * gl_ClipDistance[6]; planes that are not enabled get 0 (after the
+ * clipPlaneCount specialization constant folds), and with no hardware clip
+ * planes on Mali every written component costs a fragment-shader discard,
+ * which forces late depth/stencil updates and turns off forward pixel kill
+ * for the whole draw. A distance of 0 never clips, and an FS that reads a
+ * slot the VS does not write gets 0 as well (link-time attribute
+ * descriptors), so dropping such a slot changes no result. Only for the HW
+ * VS variant without transform feedback (XFB captures the stored value).
+ * Runs after panvk_split_clip_cull_io() (single-slot stores). */
+static void
+panvk_drop_zero_clip_stores(nir_shader *nir)
+{
+   if (nir->xfb_info || PANVK_DEBUG(NO_CLIP_DROP))
+      return;
+
+   /* bit s: slot CLIP_DIST0 + s has a store that is not all constant 0 */
+   unsigned live = 0, written = 0;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *i = nir_instr_as_intrinsic(instr);
+            if (i->intrinsic != nir_intrinsic_store_output)
+               continue;
+            const nir_io_semantics sem = nir_intrinsic_io_semantics(i);
+            if (sem.location != VARYING_SLOT_CLIP_DIST0 &&
+                sem.location != VARYING_SLOT_CLIP_DIST1)
+               continue;
+            const unsigned slot = sem.location - VARYING_SLOT_CLIP_DIST0;
+            written |= BITFIELD_BIT(slot);
+            if (sem.num_slots != 1 ||
+                !nir_src_is_const(*nir_get_io_offset_src(i))) {
+               live |= 0x3;
+               continue;
+            }
+            const unsigned wm = nir_intrinsic_write_mask(i);
+            for (unsigned c = 0; c < i->src[0].ssa->num_components; c++) {
+               if (!(wm & BITFIELD_BIT(c)))
+                  continue;
+               nir_scalar sc = nir_scalar_chase_movs(
+                  nir_get_scalar(i->src[0].ssa, c));
+               if (!nir_scalar_is_const(sc) ||
+                   nir_scalar_as_float(sc) != 0.0)
+                  live |= BITFIELD_BIT(slot);
+            }
+         }
+      }
+   }
+
+   const unsigned drop = written & ~live;
+   if (!drop)
+      return;
+
+   nir_foreach_function_impl(impl, nir) {
+      bool progress = false;
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *i = nir_instr_as_intrinsic(instr);
+            if (i->intrinsic != nir_intrinsic_store_output)
+               continue;
+            const nir_io_semantics sem = nir_intrinsic_io_semantics(i);
+            if ((sem.location == VARYING_SLOT_CLIP_DIST0 ||
+                 sem.location == VARYING_SLOT_CLIP_DIST1) &&
+                (drop & BITFIELD_BIT(sem.location - VARYING_SLOT_CLIP_DIST0))) {
+               nir_instr_remove(instr);
+               progress = true;
+            }
+         }
+      }
+      nir_progress(progress, impl, nir_metadata_control_flow);
+   }
+   for (unsigned s = 0; s < 2; s++) {
+      if (drop & BITFIELD_BIT(s))
+         nir->info.outputs_written &=
+            ~BITFIELD64_BIT(VARYING_SLOT_CLIP_DIST0 + s);
+   }
+}
 #endif
 
 
@@ -2678,8 +2775,10 @@ panvk_compile_shader(struct panvk_device *dev,
          /* LOCAL (Valkyrie, RP4-90): cull distances, see
           * panvk_lower_cull_dist_vs(). */
          /* The SW VS keeps the merged array: the passthrough GS reads it. */
-         if (v == PANVK_VS_VARIANT_HW && PANVK_DEBUG(DXVK))
+         if (v == PANVK_VS_VARIANT_HW && PANVK_DEBUG(DXVK)) {
             panvk_split_clip_cull_io(nir);
+            panvk_drop_zero_clip_stores(nir);
+         }
          if (v == PANVK_VS_VARIANT_HW && PANVK_DEBUG(DXVK) &&
              dev->vk.enabled_features.shaderCullDistance)
             panvk_lower_cull_dist_vs(nir);
@@ -2953,7 +3052,11 @@ panvk_compile_shader(struct panvk_device *dev,
       if (PANVK_DEBUG(DXVK))
          panvk_split_clip_cull_io(nir);
 
-      if (PANVK_DEBUG(DXVK) && dev->vk.enabled_features.shaderClipDistance) {
+      const bool app_discard = nir->info.fs.uses_discard;
+      bool clip_lowered = false;
+
+      if (PANVK_DEBUG(DXVK) && !PANVK_DEBUG(NO_FS_CLIP) &&
+          dev->vk.enabled_features.shaderClipDistance) {
          unsigned clip_mask = 0xff;
          if (vs_varying_layout) {
             const struct pan_varying_slot *c0 = pan_varying_layout_find_slot(
@@ -2963,10 +3066,13 @@ panvk_compile_shader(struct panvk_device *dev,
             clip_mask = (c0 ? BITFIELD_MASK(c0->ncomps) : 0) |
                         (c1 ? BITFIELD_MASK(c1->ncomps) << 4 : 0);
          }
-         if (clip_mask)
+         if (clip_mask) {
             panvk_lower_clip_fs(nir, clip_mask);
+            clip_lowered = true;
+         }
       }
-      if (PANVK_DEBUG(DXVK) && dev->vk.enabled_features.shaderCullDistance) {
+      if (PANVK_DEBUG(DXVK) && !PANVK_DEBUG(NO_FS_CLIP) &&
+          dev->vk.enabled_features.shaderCullDistance) {
          unsigned cull_slots = 0x3;
          if (vs_varying_layout) {
             cull_slots =
@@ -2975,9 +3081,13 @@ panvk_compile_shader(struct panvk_device *dev,
                (pan_varying_layout_find_slot(vs_varying_layout,
                                              PANVK_CULL_IND_SLOT + 1) ? 2 : 0);
          }
-         if (cull_slots)
+         if (cull_slots) {
             panvk_lower_cull_dist_fs(nir, cull_slots);
+            clip_lowered = true;
+         }
       }
+      variant->fs.clip_only_discard =
+         clip_lowered && !app_discard && !PANVK_DEBUG(NO_CLIP_DROP);
 #endif
 
       pan_nir_lower_mediump_io(nir);
@@ -3527,6 +3637,9 @@ panvk_deserialize_shader_variant(struct vk_device *vk_dev,
 
    case MESA_SHADER_FRAGMENT:
       shader->fs.earlyzs_lut = pan_earlyzs_analyze(&shader->info, PAN_ARCH);
+      panvk_fs_noclip_earlyzs(shader);
+      blob_copy_bytes(blob, &shader->fs.clip_only_discard,
+                      sizeof(shader->fs.clip_only_discard));
       blob_copy_bytes(blob, &shader->fs.input_attachment_read,
                       sizeof(shader->fs.input_attachment_read));
       blob_copy_bytes(blob, &shader->fs.tile_image_color_read,
@@ -3719,6 +3832,8 @@ panvk_shader_serialize_variant(struct vk_device *vk_dev,
       break;
 
    case MESA_SHADER_FRAGMENT:
+      blob_write_bytes(blob, &shader->fs.clip_only_discard,
+                       sizeof(shader->fs.clip_only_discard));
       blob_write_bytes(blob, &shader->fs.input_attachment_read,
                        sizeof(shader->fs.input_attachment_read));
       blob_write_bytes(blob, &shader->fs.tile_image_color_read,

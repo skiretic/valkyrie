@@ -472,6 +472,14 @@ struct panvk_shader_variant {
          uint32_t tile_image_color_read;
          bool tile_image_z_read;
          bool tile_image_s_read;
+         /* LOCAL (Valkyrie, RP4-90 perf): the shader's only discard is the
+          * driver's clip/cull-distance test (PANVK_DEBUG=dxvk). With a
+          * pre-rasterization shader that writes no clip distance and no cull
+          * indicator the test never fires, and a draw may use the early-ZS
+          * modes and forward pixel kill of the shader without it. */
+         bool clip_only_discard;
+         bool can_fpk_noclip;
+         struct pan_earlyzs_lut earlyzs_lut_noclip;
       } fs;
    };
 

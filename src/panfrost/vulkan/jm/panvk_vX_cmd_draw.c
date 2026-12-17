@@ -1454,6 +1454,21 @@ panvk_emit_tiler_primitive_size(struct panvk_cmd_buffer *cmdbuf,
    }
 }
 
+#if PAN_ARCH == 9
+/* LOCAL (Valkyrie, RP4-90 perf): no clip-distance slot and no cull
+ * indicator in the pre-rasterization shader's outputs (an FS reads 0 for
+ * them: no clip/cull discard). Slot locations as in panvk_vX_shader.c. */
+static bool
+panvk_hw_vs_writes_no_clip(const struct panvk_shader_variant *vs)
+{
+   const struct pan_varying_layout *l = &vs->info.varyings.formats;
+   return !pan_varying_layout_find_slot(l, VARYING_SLOT_CLIP_DIST0) &&
+          !pan_varying_layout_find_slot(l, VARYING_SLOT_CLIP_DIST1) &&
+          !pan_varying_layout_find_slot(l, VARYING_SLOT_BOUNDING_BOX0) &&
+          !pan_varying_layout_find_slot(l, VARYING_SLOT_BOUNDING_BOX1);
+}
+#endif
+
 static void
 panvk_emit_tiler_dcd(struct panvk_cmd_buffer *cmdbuf,
                      const struct panvk_draw_data *draw,
@@ -1540,16 +1555,35 @@ panvk_emit_tiler_dcd(struct panvk_cmd_buffer *cmdbuf,
          if (roa & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT))
             zs_read = PAN_EARLYZS_ZS_TILEBUF_READ_NO_OPT;
 
+         /* LOCAL (Valkyrie, RP4-90 perf): an FS whose only discard is the
+          * driver's clip/cull test, behind a shader that writes no clip
+          * distance or cull indicator, never discards. */
+         const bool noclip = fs->fs.clip_only_discard &&
+                             panvk_hw_vs_writes_no_clip(get_hw_vs(cmdbuf));
+
          struct pan_earlyzs_state earlyzs =
-            pan_earlyzs_get(fs->fs.earlyzs_lut, writes_zs || has_oq,
+            pan_earlyzs_get(noclip ? fs->fs.earlyzs_lut_noclip
+                                   : fs->fs.earlyzs_lut,
+                            writes_zs || has_oq,
                             alpha_to_coverage, ds_test_always_passes(cmdbuf),
                             zs_read);
 
          cfg.flags_0.pixel_kill_operation = earlyzs.kill;
          cfg.flags_0.zs_update_operation = earlyzs.update;
 
+         VALK_STAT_ADD(draws, 1);
+         VALK_STAT_ADD(late_update,
+                       earlyzs.update == MALI_PIXEL_KILL_FORCE_LATE);
+         VALK_STAT_ADD(late_kill, earlyzs.kill == MALI_PIXEL_KILL_FORCE_LATE);
+         VALK_STAT_ADD(roa_zs, (roa & (VK_IMAGE_ASPECT_DEPTH_BIT |
+                                       VK_IMAGE_ASPECT_STENCIL_BIT)) != 0);
+         VALK_STAT_ADD(roa_color, roa_color);
+         VALK_STAT_ADD(fs_discard, fs->info.fs.can_discard && !noclip);
+         VALK_STAT_ADD(noclip, noclip);
+
          cfg.flags_0.allow_forward_pixel_to_kill =
-            fs->info.fs.can_fpk && !(rt_mask & ~rt_written) &&
+            (noclip ? fs->fs.can_fpk_noclip : fs->info.fs.can_fpk) &&
+            !(rt_mask & ~rt_written) &&
             !(rt_read & rt_written) && !alpha_to_coverage &&
             !cmdbuf->state.gfx.cb.info.any_dest_read && !roa_color;
          cfg.flags_0.allow_forward_pixel_to_be_killed = !fs->info.writes_global;
@@ -1560,8 +1594,8 @@ panvk_emit_tiler_dcd(struct panvk_cmd_buffer *cmdbuf,
             dyns->ms.rasterization_samples > 1;
 
          cfg.flags_0.shader_modifies_coverage =
-            fs->info.fs.writes_coverage || fs->info.fs.can_discard ||
-            alpha_to_coverage;
+            fs->info.fs.writes_coverage ||
+            (fs->info.fs.can_discard && !noclip) || alpha_to_coverage;
 
          cfg.flags_0.alpha_to_coverage = alpha_to_coverage;
 

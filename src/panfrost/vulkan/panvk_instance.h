@@ -64,6 +64,12 @@ enum panvk_debug_flags {
  * filled) and multiViewport (viewport/scissor 0 is used for every
  * primitive). Off by default. */
 #define PANVK_DEBUG_DXVK (1ull << 42)
+/* LOCAL (Valkyrie, RP4-90 perf): measurement knobs for the DXVK switch.
+ * no_fs_clip skips the FS clip/cull tests (WRONG with live clip planes; an
+ * upper bound of their cost). no_clip_drop keeps VS clip distances that are
+ * the constant 0 (the A side of the drop in panvk_drop_zero_clip_stores()). */
+#define PANVK_DEBUG_NO_FS_CLIP (1ull << 50)
+#define PANVK_DEBUG_NO_CLIP_DROP (1ull << 51)
 
 extern uint64_t panvk_debug;
 
@@ -75,7 +81,10 @@ struct panvk_valk_stats {
    uint64_t submits, batches, vtc_jobs, frag_jobs, bos, reissued,
       reissue_wait_ns, submit_ns, barriers, barrier_rp_splits, dep_now,
       dep_lazy, dep_lazy_resolved, rp_merges, rp_merge_splits, rp_merge_ends,
-      compute_folds, copy_merges, copy_merge_no_window, copy_merge_fs_unknown;
+      compute_folds, copy_merges, copy_merge_no_window, copy_merge_fs_unknown,
+      /* RP4-90 perf: draws (DCDs), late ZS update, late kill, in-pass
+       * barrier ROA on ZS / colour, FS discard, FS clip test skipped */
+      draws, late_update, late_kill, roa_zs, roa_color, fs_discard, noclip;
 };
 
 extern bool panvk_valk_stats_on;
