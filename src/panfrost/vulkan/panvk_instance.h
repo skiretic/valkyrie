@@ -73,6 +73,9 @@ enum panvk_debug_flags {
  * the constant 0 (the A side of the drop in panvk_drop_zero_clip_stores()). */
 #define PANVK_DEBUG_NO_FS_CLIP (1ull << 50)
 #define PANVK_DEBUG_NO_CLIP_DROP (1ull << 51)
+/* LOCAL (Valkyrie, RP4-93): PANVK_DEBUG=no_tess hides tessellationShader on
+ * v9 JM (compute emulation, research/valkyrie-tess.md). */
+#define PANVK_DEBUG_NO_TESS (1ull << 52)
 
 extern uint64_t panvk_debug;
 

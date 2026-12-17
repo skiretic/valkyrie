@@ -640,6 +640,195 @@ panlib_jm_cs_stats(global uint32_t *cs_invocations, constant uint32_t *grid,
    *cs_invocations += local_size * grid[0] * grid[1] * grid[2];
 }
 
+
+/* LOCAL (Valkyrie, RP4-93): tessellation on the v9 job manager, after
+ * Honeykrisp (libagx tessellation.cl/tessellator.cl/geometry.cl).
+ *
+ * Per draw: [panlib_jm_tess_setup_indirect] -> SW VS -> TCS ->
+ * panlib_tess_<domain>(COUNT) -> panlib_jm_prefix_sum_tess ->
+ * panlib_tess_<domain>(WITH_COUNTS) -> rasterization draw of p->out_draws.
+ *
+ * The tessellator kernels loop over the patches with a stride (the thread
+ * count), so indirect draws need no grid patching. */
+#define POLY_TESS_PREALLOC_POINTS 1
+#include "poly/cl/tessellator.h"
+
+#define PANLIB_TESS_KERNEL(name, fn)                                           \
+   KERNEL(64)                                                                  \
+   panlib_tess_##name(constant struct poly_tess_params *p, uint32_t stride,    \
+                      enum poly_tess_mode mode__2)                             \
+   {                                                                           \
+      if (mode__2 == POLY_TESS_MODE_WITH_COUNTS && !p->index_buffer)          \
+         return;                                                              \
+      for (uint patch = cl_global_id.x; patch < p->nr_patches;               \
+           patch += stride)                                                    \
+         fn(p, patch, mode__2);                                                \
+   }
+
+PANLIB_TESS_KERNEL(isoline, poly_tess_isoline_process)
+PANLIB_TESS_KERNEL(tri, poly_tess_tri_process)
+PANLIB_TESS_KERNEL(quad, poly_tess_quad_process)
+
+/* Inclusive prefix sum of the per-patch index counts (one workgroup; the
+ * libagx version assumes 32-wide subgroups), then allocate the index buffer
+ * and the points behind it (see poly_heap_alloc_points()) and write the
+ * VkDrawIndexedIndirectCommand of the rasterization draw. A draw whose
+ * buffers do not fit the poly heap, or with more than max_indices indices
+ * (0 = no cap: the tiler heap charge), is dropped: empty draw, index_buffer
+ * 0. */
+#define PANLIB_TESS_SCAN_WG 128
+KERNEL(128)
+panlib_jm_prefix_sum_tess(global struct poly_tess_params *p,
+                          uint32_t max_indices)
+{
+   local ulong partial[PANLIB_TESS_SCAN_WG];
+   const uint t = cl_local_id.x;
+   const uint n = p->nr_patches;
+   const uint chunk = DIV_ROUND_UP(n, PANLIB_TESS_SCAN_WG);
+   const uint start = min(t * chunk, n);
+   const uint end = min(start + chunk, n);
+   global uint32_t *counts = p->counts;
+
+   ulong sum = 0;
+   for (uint i = start; i < end; i++)
+      sum += counts[i];
+   partial[t] = sum;
+   barrier(CLK_LOCAL_MEM_FENCE);
+
+   if (t == 0) {
+      ulong acc = 0;
+      for (uint i = 0; i < PANLIB_TESS_SCAN_WG; i++) {
+         ulong v = partial[i];
+         partial[i] = acc;
+         acc += v;
+      }
+   }
+   barrier(CLK_LOCAL_MEM_FENCE);
+
+   ulong acc = partial[t];
+   for (uint i = start; i < end; i++) {
+      acc += counts[i];
+      counts[i] = (uint)acc;
+   }
+
+   if (t != PANLIB_TESS_SCAN_WG - 1)
+      return;
+
+   /* acc is the total here (the last chunk ends at n). */
+   global uint32_t *desc = p->out_draws;
+   uint offs = 0;
+   bool ok = n > 0 && acc > 0 && acc <= 0x3fffffff &&
+             (!max_indices || acc <= max_indices);
+   if (ok) {
+      /* indices, alignment, points */
+      const ulong size = acc * 4 + 16 + acc * sizeof(struct poly_tess_point);
+      ok = poly_heap_try_alloc_offs(p->heap, size, 16, &offs);
+   }
+
+   if (!ok) {
+      p->index_buffer = 0;
+      desc[0] = 0;
+      desc[1] = 0;
+      desc[2] = 0;
+      desc[3] = 0;
+      desc[4] = 0;
+      return;
+   }
+
+   p->index_buffer = (global uint32_t *)(((uintptr_t)p->heap->base) + offs);
+   desc[0] = (uint)acc; /* count */
+   desc[1] = 1;         /* instance_count */
+   desc[2] = offs / 4;  /* start */
+   desc[3] = 0;         /* index_bias */
+   desc[4] = 0;         /* start_instance */
+}
+
+/* Setup of an indirect tessellation draw: libagx_tess_setup_indirect (the
+ * per-patch buffers and the SW VS output buffer in the poly heap), plus what
+ * the CSF command stream does around it on Asahi: the grids of the SW VS and
+ * TCS compute jobs (added NOT_STARTED), the VS draw sysvals and per-instance
+ * attributes (as panlib_jm_gs_setup_indirect). draw is a
+ * VkDraw[Indexed]IndirectCommand. A draw that does not fit is dropped (no
+ * patches, empty jobs). */
+KERNEL(1)
+panlib_jm_tess_setup_indirect(global struct poly_tess_params *p,
+                              global struct poly_vertex_params *vp,
+                              constant uint32_t *draw,
+                              uint64_t in_index_buffer,
+                              global uint8_t *vs_job,
+                              global uint8_t *tcs_job,
+                              global uint32_t *tcs_grid,
+                              global uint32_t *first_vertex_sysval,
+                              global uint32_t *first_instance_sysval,
+                              global struct mali_attribute_packed *attribs,
+                              global struct libpan_draw_helper_attrib_info *attrib_infos,
+                              uint32_t attribs_mask,
+                              uint32_t in_index_size_B,
+                              uint32_t in_index_buffer_range_el)
+{
+   uint count = draw[0], instance_count = draw[1];
+   uint in_patches = count / p->input_patch_size;
+   ulong unrolled = (ulong)in_patches * instance_count;
+
+   ulong tcs_B = unrolled * p->tcs_stride_el * 4;
+   ulong per_patch_B = unrolled * 4;
+   ulong vb_B =
+      (ulong)poly_tcs_in_size(1, vp->outputs) * count * instance_count;
+   ulong alloc = tcs_B + 16 + 2 * (per_patch_B + 16) + vb_B + 16;
+
+   uint offs = 0;
+   bool ok = unrolled > 0 && unrolled < (1u << 19) &&
+             (ulong)count * instance_count <= 0x3fffffff &&
+             poly_heap_try_alloc_offs(p->heap, alloc, 16, &offs);
+   if (!ok) {
+      in_patches = 0;
+      unrolled = 0;
+      count = 0;
+      instance_count = 0;
+   }
+
+   uintptr_t blob = ((uintptr_t)p->heap->base) + offs;
+   p->tcs_buffer = (global float *)blob;
+   blob = align(blob + tcs_B, 16);
+   p->coord_allocs = (global uint *)blob;
+   blob = align(blob + per_patch_B, 16);
+   p->counts = (global uint32_t *)blob;
+   blob = align(blob + per_patch_B, 16);
+   vp->output_buffer = blob;
+
+   p->patches_per_instance = in_patches;
+   p->nr_patches = (uint)unrolled;
+   vp->verts_per_instance = count;
+
+   if (in_index_size_B) {
+      vp->index_buffer =
+         poly_index_buffer(in_index_buffer, in_index_buffer_range_el,
+                           draw[2], in_index_size_B,
+                           nir_load_ro_sink_address_poly());
+      vp->index_buffer_range_el =
+         poly_index_buffer_range_el(in_index_buffer_range_el, draw[2]);
+   }
+
+   vp->grid[0] = count;
+   vp->grid[1] = instance_count;
+   vp->grid[2] = 1;
+   tcs_grid[0] = in_patches;
+   tcs_grid[1] = instance_count;
+   tcs_grid[2] = 1;
+
+   const uint32_t first_vertex = in_index_size_B ? draw[3] : draw[2];
+   const uint32_t first_instance = in_index_size_B ? draw[4] : draw[3];
+   *first_vertex_sysval = first_vertex;
+   *first_instance_sysval = first_instance;
+   panlib_patch_instance_attribs(attribs, attrib_infos, attribs_mask,
+                                 first_instance);
+
+   if (vs_job)
+      panlib_patch_compute_job(vs_job, vp->grid);
+   if (tcs_job)
+      panlib_patch_compute_job(tcs_job, tcs_grid);
+}
+
 #elif PAN_ARCH < 9
 
 struct panlib_draw_info {

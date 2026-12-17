@@ -41,6 +41,13 @@ panvk_gs_enabled(const struct panvk_instance *instance)
    return PAN_ARCH >= 10 && instance->drirc.misc.enable_gs_xfb;
 }
 
+/* LOCAL (Valkyrie, RP4-93): tessellation by compute emulation on v9 JM. */
+static bool
+panvk_tess_enabled(void)
+{
+   return PAN_ARCH == 9 && !PANVK_DEBUG(NO_TESS);
+}
+
 /* LOCAL (Valkyrie, RP4-90): PANVK_DEBUG=dxvk, see panvk_instance.h. */
 static bool
 panvk_dxvk_compat(void)
@@ -343,7 +350,7 @@ panvk_per_arch(get_physical_device_features)(
        * (v10+), the only others with a GS implementation; on v6/v7 it would
        * advertise GS with nothing behind it (see panvk_gs_enabled()). */
       .geometryShader = panvk_gs_enabled(instance),
-      .tessellationShader = false,
+      .tessellationShader = panvk_tess_enabled(),
       .sampleRateShading = true,
       .dualSrcBlend = true,
       .logicOp = true,
@@ -410,7 +417,7 @@ panvk_per_arch(get_physical_device_features)(
       .storageInputOutput16 = true,
       .multiview = PAN_ARCH >= 9,
       .multiviewGeometryShader = PAN_ARCH == 9, /* RP4-71 M2 */
-      .multiviewTessellationShader = false,
+      .multiviewTessellationShader = false, /* RP4-93: not yet */
       .variablePointersStorageBuffer = true,
       .variablePointers = true,
       .protectedMemory = false,
@@ -1516,6 +1523,21 @@ panvk_per_arch(get_physical_device_properties)(
    snprintf(properties->driverName, VK_MAX_DRIVER_NAME_SIZE, "Valkyrie");
    snprintf(properties->driverInfo, VK_MAX_DRIVER_INFO_SIZE,
             "Valkyrie " VALKYRIE_VERSION ", Mesa " PACKAGE_VERSION MESA_GIT_SHA1);
+
+   /* LOCAL (Valkyrie, RP4-93): tessellation by compute emulation. The
+    * Vulkan minimums except the patch size (32, as Honeykrisp): the TCS
+    * reads the SW VS output buffer and writes memory, so the varying limits
+    * are those of the VS (32 vec4). */
+   if (panvk_tess_enabled()) {
+      properties->maxTessellationGenerationLevel = 64;
+      properties->maxTessellationPatchSize = 32;
+      properties->maxTessellationControlPerVertexInputComponents = 128;
+      properties->maxTessellationControlPerVertexOutputComponents = 128;
+      properties->maxTessellationControlPerPatchOutputComponents = 120;
+      properties->maxTessellationControlTotalOutputComponents = 4096;
+      properties->maxTessellationEvaluationInputComponents = 128;
+      properties->maxTessellationEvaluationOutputComponents = 128;
+   }
 
    if (panvk_gs_enabled(instance)) {
       /* LOCAL (Valkyrie, RP4-71 M2): libpoly turns GS instancing into a

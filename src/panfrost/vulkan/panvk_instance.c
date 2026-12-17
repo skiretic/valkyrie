@@ -75,6 +75,7 @@ static const struct debug_control panvk_debug_options[] = {
    {"no_dxvk", PANVK_DEBUG_NO_DXVK},
    {"no_fs_clip", PANVK_DEBUG_NO_FS_CLIP},
    {"no_clip_drop", PANVK_DEBUG_NO_CLIP_DROP},
+   {"no_tess", PANVK_DEBUG_NO_TESS},
    {NULL, 0},
 };
 

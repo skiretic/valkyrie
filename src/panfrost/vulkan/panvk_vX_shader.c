@@ -236,6 +236,19 @@ panvk_lower_sysvals(nir_builder *b, nir_instr *instr, void *data)
    case nir_intrinsic_load_geometry_param_buffer_poly:
       val = load_sysval(b, graphics, bit_size, poly.geometry_params);
       break;
+   /* LOCAL (Valkyrie, RP4-93) */
+   case nir_intrinsic_load_tess_param_buffer_poly:
+      val = load_sysval(b, graphics, bit_size, poly.tess_params);
+      break;
+   case nir_intrinsic_load_vs_outputs_poly: {
+      /* The TCS reads the SW VS outputs: the mask is in the vertex params. */
+      nir_def *vp = load_sysval(b, graphics, 64, poly.vertex_params);
+      val = nir_load_global_constant(
+         b, 1, 64,
+         nir_iadd_imm(b, vp, offsetof(struct poly_vertex_params, outputs)),
+         .align_mul = 8);
+      break;
+   }
    case nir_intrinsic_load_rasterization_stream:
       val = load_sysval(b, graphics, bit_size, poly.rasterization_stream);
       break;
@@ -2734,6 +2747,60 @@ panvk_drop_zero_clip_stores(nir_shader *nir)
 #endif
 
 
+#if PAN_ARCH == 9
+/* LOCAL (Valkyrie, RP4-93): I/O lowering of the tessellation stages. libpoly
+ * addresses TCS outputs and TES inputs in memory and takes indirect offsets
+ * and vertex indices, so only the TES outputs (a hardware VS's varyings) get
+ * their indirect derefs lowered. */
+static void
+panvk_lower_tess_io(nir_shader *nir)
+{
+   NIR_PASS(_, nir, nir_lower_var_copies);
+   if (nir->info.stage == MESA_SHADER_TESS_EVAL) {
+      NIR_PASS(_, nir, nir_lower_indirect_derefs_to_if_else_trees,
+               nir_var_shader_out, UINT32_MAX);
+   }
+   NIR_PASS(_, nir, nir_lower_io, nir_var_shader_in | nir_var_shader_out,
+            glsl_type_size, nir_lower_io_lower_64bit_to_32);
+   NIR_PASS(_, nir, nir_opt_copy_prop);
+   NIR_PASS(_, nir, nir_opt_constant_folding);
+   NIR_PASS(_, nir, nir_opt_dce);
+}
+
+/* A TCS patch is one workgroup of output_patch_size invocations, which can be
+ * more than a G77 subgroup (16): keep the workgroup scope of barriers on the
+ * outputs (libpoly narrows barriers that only order outputs to the subgroup,
+ * so mark them as ordering global memory too, where the outputs now live). */
+static bool
+panvk_tcs_widen_barrier(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_barrier)
+      return false;
+
+   nir_variable_mode modes = nir_intrinsic_memory_modes(intr);
+   if (!(modes & nir_var_shader_out))
+      return false;
+
+   nir_intrinsic_set_memory_modes(intr, modes | nir_var_mem_global);
+   if (nir_intrinsic_execution_scope(intr) < SCOPE_WORKGROUP)
+      nir_intrinsic_set_execution_scope(intr, SCOPE_WORKGROUP);
+   if (nir_intrinsic_memory_scope(intr) < SCOPE_WORKGROUP)
+      nir_intrinsic_set_memory_scope(intr, SCOPE_WORKGROUP);
+   return true;
+}
+
+static void
+panvk_record_tess_info(struct panvk_shader *shader, const nir_shader *nir)
+{
+   shader->tess_info = (struct panvk_tess_info){
+      .mode = nir->info.tess._primitive_mode,
+      .spacing = nir->info.tess.spacing,
+      .points = nir->info.tess.point_mode,
+      .ccw = nir->info.tess.ccw,
+   };
+}
+#endif
+
 static VkResult
 panvk_compile_shader(struct panvk_device *dev,
                      struct vk_shader_compile_info *info,
@@ -3106,6 +3173,135 @@ panvk_compile_shader(struct panvk_device *dev,
 
       break;
    }
+
+#if PAN_ARCH == 9
+   /* LOCAL (Valkyrie, RP4-93): tessellation by compute emulation. The TCS
+    * runs as a compute shader, one workgroup of output_patch_size
+    * invocations per patch, reading the SW VS outputs and writing its
+    * outputs to memory (poly_nir_lower_tcs). */
+   case MESA_SHADER_TESS_CTRL: {
+      nir_shader *nir = info->nir;
+      struct panvk_shader_variant *variant = &shader->variants[0];
+
+      panvk_lower_nir(dev, nir, info->set_layout_count, info->set_layouts,
+                      info->robustness, state, &shader->desc_info);
+
+      nir_assign_io_var_locations(nir, nir_var_shader_in);
+      nir_assign_io_var_locations(nir, nir_var_shader_out);
+      panvk_lower_tess_io(nir);
+      nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+
+      panvk_record_tess_info(shader, nir);
+      shader->tcs.output_patch_size = nir->info.tess.tcs_vertices_out;
+      shader->tcs.per_vertex_outputs = poly_tcs_per_vertex_outputs(nir);
+      shader->tcs.nr_patch_outputs =
+         util_last_bit(nir->info.patch_outputs_written);
+      shader->tcs.output_stride = poly_tcs_output_stride(nir);
+
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, panvk_tcs_widen_barrier,
+               nir_metadata_all, NULL);
+      NIR_PASS(_, nir, poly_nir_lower_tcs, false);
+      NIR_PASS(_, nir, poly_nir_lower_sysvals);
+
+      const unsigned wg = MAX2(shader->tcs.output_patch_size, 1);
+      panvk_nir_make_compute_shader(nir);
+      nir->info.workgroup_size[0] = wg;
+      NIR_PASS(_, nir, nir_lower_global_vars_to_local);
+
+      variant->own_bin = true;
+      result = panvk_compile_nir(dev, nir, info->internal_flags, &inputs,
+                                 state, noperspective_varyings,
+                                 &shader->desc_info, variant);
+      if (result != VK_SUCCESS) {
+         panvk_shader_destroy(&dev->vk, &shader->vk, pAllocator);
+         return result;
+      }
+      break;
+   }
+
+   /* The TES: HW variant = the IDVS vertex shader of the rasterization draw,
+    * one vertex per tessellated point (the index buffer the tessellator
+    * wrote holds patch * POLY_TES_PATCH_ID_STRIDE + point); SW variant =
+    * compute before a GS (or the XFB passthrough GS). */
+   case MESA_SHADER_TESS_EVAL: {
+      VkShaderStageFlags next_stage_mask = info->next_stage_mask;
+      if (info->nir->xfb_info != NULL)
+         next_stage_mask |= VK_SHADER_STAGE_GEOMETRY_BIT;
+      const bool needs_sw = next_stage_mask & VK_SHADER_STAGE_GEOMETRY_BIT;
+
+      panvk_lower_nir(dev, info->nir, info->set_layout_count,
+                      info->set_layouts, info->robustness, state,
+                      &shader->desc_info);
+
+      panvk_record_tess_info(shader, info->nir);
+      if (info->nir->info.tess.tcs_vertices_out) {
+         NIR_PASS(_, info->nir, nir_lower_patch_vertices,
+                  info->nir->info.tess.tcs_vertices_out, NULL);
+      }
+
+      nir_assign_io_var_locations(info->nir, nir_var_shader_in);
+      nir_assign_io_var_locations(info->nir, nir_var_shader_out);
+      panvk_lower_tess_io(info->nir);
+      nir_shader_gather_info(info->nir, nir_shader_get_entrypoint(info->nir));
+
+      const enum panvk_vs_variant last_variant =
+         needs_sw ? PANVK_VS_VARIANT_SW : PANVK_VS_VARIANT_HW;
+
+      for (enum panvk_vs_variant v = 0; v <= last_variant; v++) {
+         struct panvk_shader_variant *variant = &shader->variants[v];
+         struct pan_compile_inputs variant_inputs = inputs;
+         const bool clone_nir = (v != last_variant);
+         nir_shader *nir =
+            clone_nir ? nir_shader_clone(NULL, info->nir) : info->nir;
+
+         if (v == PANVK_VS_VARIANT_HW) {
+            NIR_PASS(_, nir, poly_nir_lower_tes, true);
+            if (PANVK_DEBUG(DXVK)) {
+               panvk_split_clip_cull_io(nir);
+               panvk_drop_zero_clip_stores(nir);
+               if (dev->vk.enabled_features.shaderCullDistance)
+                  panvk_lower_cull_dist_vs(nir);
+            }
+            pan_nir_lower_mediump_io(nir);
+            NIR_PASS(_, nir, nir_opt_constant_folding);
+            NIR_PASS(_, nir, nir_recompute_io_bases, nir_var_shader_out);
+         } else {
+            NIR_PASS(_, nir, poly_nir_lower_tes, false);
+            NIR_PASS(_, nir, poly_nir_lower_vs_before_gs);
+         }
+
+         struct pan_varying_layout varying_layout;
+         if (v == PANVK_VS_VARIANT_HW) {
+            pan_varying_collect_formats(&varying_layout, nir, PAN_ARCH,
+                                        false);
+            pan_build_varying_layout_compact(&varying_layout, nir, PAN_ARCH);
+            variant_inputs.varying_layout = &varying_layout;
+            /* No vertex attributes: "robust". */
+            NIR_PASS(_, nir, panvk_lower_vs_vertex_guard, true);
+         } else {
+            NIR_PASS(_, nir, poly_nir_lower_sysvals);
+            panvk_nir_make_compute_shader(nir);
+         }
+
+         variant->own_bin = true;
+         result = panvk_compile_nir(dev, nir, info->internal_flags,
+                                    &variant_inputs, state,
+                                    noperspective_varyings,
+                                    &shader->desc_info, variant);
+         if (clone_nir)
+            ralloc_free(nir);
+
+         if (result != VK_SUCCESS) {
+            panvk_shader_destroy(&dev->vk, &shader->vk, pAllocator);
+            return result;
+         }
+
+         if (v == PANVK_VS_VARIANT_SW)
+            assert(variant->info.cs.allow_merging_workgroups);
+      }
+      break;
+   }
+#endif
 
    case MESA_SHADER_FRAGMENT: {
       struct panvk_shader_variant *variant =
@@ -3869,6 +4065,17 @@ panvk_deserialize_shader(struct vk_device *vk_dev, struct blob_reader *blob,
          return vk_error(device, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
    }
 
+   /* LOCAL (Valkyrie, RP4-93) */
+   if (shader->vk.stage == MESA_SHADER_TESS_CTRL ||
+       shader->vk.stage == MESA_SHADER_TESS_EVAL) {
+      blob_copy_bytes(blob, &shader->tess_info, sizeof(shader->tess_info));
+      blob_copy_bytes(blob, &shader->tcs, sizeof(shader->tcs));
+      if (blob->overrun) {
+         panvk_shader_destroy(vk_dev, &shader->vk, pAllocator);
+         return vk_error(device, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
+      }
+   }
+
    /* LOCAL (Valkyrie, RP4-71) */
    if (shader->vk.stage == MESA_SHADER_VERTEX) {
       uint32_t n = blob_read_uint32(blob);
@@ -4008,6 +4215,13 @@ panvk_shader_serialize(struct vk_device *vk_dev,
 
    if (shader->vk.stage == MESA_SHADER_GEOMETRY)
       blob_write_bytes(blob, &shader->gs_info, sizeof(shader->gs_info));
+
+   /* LOCAL (Valkyrie, RP4-93) */
+   if (shader->vk.stage == MESA_SHADER_TESS_CTRL ||
+       shader->vk.stage == MESA_SHADER_TESS_EVAL) {
+      blob_write_bytes(blob, &shader->tess_info, sizeof(shader->tess_info));
+      blob_write_bytes(blob, &shader->tcs, sizeof(shader->tcs));
+   }
 
    /* LOCAL (Valkyrie, RP4-71) */
    if (shader->vk.stage == MESA_SHADER_VERTEX) {

@@ -160,6 +160,10 @@ struct panvk_graphics_sysvals {
       /* Address of geometry param buffer if GS is used, else 0 */
       uint64_t geometry_params;
 
+      /* LOCAL (Valkyrie, RP4-93): address of the poly_tess_params of the
+       * current tessellation draw, else 0. */
+      uint64_t tess_params;
+
       /* Pipeline statistics queries. This is a base address with flags. */
       uint64_t pipeline_stats;
       VkQueryPipelineStatisticFlags pipeline_stats_flags;
@@ -563,6 +567,22 @@ struct panvk_shader {
    struct panvk_shader_desc_info desc_info;
    struct poly_gs_info gs_info;
 
+   /* LOCAL (Valkyrie, RP4-93): tessellation by compute emulation (libpoly,
+    * as Honeykrisp). TCS and TES both record the domain info they declare;
+    * the draw merges them (panvk_tess_info_merge()). */
+   struct panvk_tess_info {
+      uint8_t mode;    /* enum tess_primitive_mode */
+      uint8_t spacing; /* enum gl_tess_spacing */
+      uint8_t points;
+      uint8_t ccw;
+   } tess_info;
+   struct {
+      uint32_t output_patch_size;
+      uint32_t nr_patch_outputs;
+      uint32_t output_stride;
+      uint64_t per_vertex_outputs;
+   } tcs;
+
    /* LOCAL (Valkyrie, RP4-71): transform feedback of a vertex shader. The
     * capture runs in a libpoly passthrough geometry shader, built at draw
     * time per input primitive class (panvk_per_arch(xfb_passthrough_gs)())
@@ -584,7 +604,9 @@ struct panvk_shader {
 static inline unsigned
 panvk_shader_num_variants(mesa_shader_stage stage)
 {
-   if (stage == MESA_SHADER_VERTEX)
+   /* LOCAL (Valkyrie, RP4-93): the TES has the VS variants: HW = the TES
+    * as the IDVS vertex shader, SW = the TES as compute before a GS. */
+   if (stage == MESA_SHADER_VERTEX || stage == MESA_SHADER_TESS_EVAL)
       return PANVK_VS_VARIANTS;
 
    if (stage == MESA_SHADER_GEOMETRY)
@@ -612,7 +634,8 @@ panvk_shader_variant_name(const struct panvk_shader *shader,
    unsigned i = variant - shader->variants;
    assert(i < panvk_shader_num_variants(shader->vk.stage));
 
-   if (shader->vk.stage == MESA_SHADER_VERTEX) {
+   if (shader->vk.stage == MESA_SHADER_VERTEX ||
+       shader->vk.stage == MESA_SHADER_TESS_EVAL) {
       assert(i < ARRAY_SIZE(panvk_vs_shader_variant_name));
       return panvk_vs_shader_variant_name[i];
    }
@@ -625,6 +648,18 @@ panvk_shader_variant_name(const struct panvk_shader *shader,
    assert(panvk_shader_num_variants(shader->vk.stage) == 1);
 
    return NULL;
+}
+
+static inline struct panvk_tess_info
+panvk_tess_info_merge(struct panvk_tess_info a, struct panvk_tess_info b)
+{
+   /* Unspecified is 0 for mode and spacing (as hk_tess_info_merge()). */
+   return (struct panvk_tess_info){
+      .mode = a.mode ? a.mode : b.mode,
+      .spacing = a.spacing ? a.spacing : b.spacing,
+      .points = a.points | b.points,
+      .ccw = a.ccw | b.ccw,
+   };
 }
 
 static const struct panvk_shader_variant *
@@ -641,7 +676,8 @@ static const struct panvk_shader_variant *
 panvk_hw_vs_variant(const struct panvk_shader *shader)
 {
    assert(shader);
-   assert(shader->vk.stage == MESA_SHADER_VERTEX);
+   assert(shader->vk.stage == MESA_SHADER_VERTEX ||
+          shader->vk.stage == MESA_SHADER_TESS_EVAL);
    return &shader->variants[PANVK_VS_VARIANT_HW];
 }
 
@@ -649,7 +685,8 @@ static const struct panvk_shader_variant *
 panvk_sw_vs_variant(const struct panvk_shader *shader)
 {
    assert(shader);
-   assert(shader->vk.stage == MESA_SHADER_VERTEX);
+   assert(shader->vk.stage == MESA_SHADER_VERTEX ||
+          shader->vk.stage == MESA_SHADER_TESS_EVAL);
    return &shader->variants[PANVK_VS_VARIANT_SW];
 }
 
