@@ -132,6 +132,56 @@ panvk_job_desc_size(const uint32_t *w)
    }
 }
 
+#if PAN_ARCH == 9
+/* LOCAL (Valkyrie, RP4-96 debug): with PANVK_DEBUG=sync, each job chain is
+ * waited for right after its submit. Walk its job headers; at the first one
+ * that is not COMPLETE, print the job, decode both chains of the batch
+ * (descriptors, shaders with disassembly) into PANDECODE_DUMP_FILE, then
+ * abort, as pandecode_abort_on_fault() did, but leaving the decode behind.
+ * Debug only: nothing changes unless PANVK_DEBUG=sync. */
+static void
+panvk_sync_decode_fault(struct panvk_device *dev, const struct panvk_batch *batch,
+                        uint64_t jc, const char *what, unsigned gpu_id)
+{
+   struct pandecode_context *ctx = dev->debug.decode_ctx;
+   uint64_t va = jc;
+   unsigned n = 0;
+
+   simple_mtx_lock(&ctx->lock);
+   do {
+      const struct mali_job_header_packed *p =
+         PANDECODE_PTR(ctx, va, struct mali_job_header_packed);
+      pan_unpack(p, JOB_HEADER, h);
+
+      if (h.exception_status != 0x1) {
+         simple_mtx_unlock(&ctx->lock);
+         fprintf(stderr,
+                 "valk-fault: %s chain 0x%" PRIx64 " job #%u at 0x%" PRIx64
+                 ": type %u index %u exception_status 0x%x"
+                 " first_incomplete_task %u fault_pointer 0x%" PRIx64
+                 " next 0x%" PRIx64 "; batch vtc 0x%" PRIx64 " frag 0x%" PRIx64
+                 "\n",
+                 what, jc, n, va, (unsigned)h.type, h.index,
+                 (unsigned)h.exception_status, (unsigned)h.first_incomplete_task,
+                 (uint64_t)h.fault_pointer,
+                 h.next, batch->vtc_jc.first_job, batch->frag_jc.first_job);
+         fflush(stderr);
+         if (batch->vtc_jc.first_job)
+            pandecode_jc(ctx, batch->vtc_jc.first_job, gpu_id);
+         if (batch->frag_jc.first_job)
+            pandecode_jc(ctx, batch->frag_jc.first_job, gpu_id);
+         fprintf(stderr, "valk-fault: decode written, aborting\n");
+         fflush(NULL);
+         abort();
+      }
+      va = h.next;
+      n++;
+   } while (va);
+   pandecode_map_read_write(ctx);
+   simple_mtx_unlock(&ctx->lock);
+}
+#endif
+
 /* LOCAL (Valkyrie, RP4-59): skipping the kernel's per-job cache
  * clean+invalidate inside one vkQueueSubmit.
  *
@@ -494,9 +544,15 @@ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
       if (PANVK_DEBUG(DUMP))
          pandecode_dump_mappings(dev->debug.decode_ctx);
 
-      if (PANVK_DEBUG(SYNC))
+      if (PANVK_DEBUG(SYNC)) {
+#if PAN_ARCH == 9
+         panvk_sync_decode_fault(dev, batch, submit.jc, "vtc",
+                                 phys_dev->kmod.dev->props.gpu_id);
+#else
          pandecode_abort_on_fault(dev->debug.decode_ctx, submit.jc,
                                   phys_dev->kmod.dev->props.gpu_id);
+#endif
+      }
    }
 
    if (batch->frag_jc.first_job) {
@@ -563,9 +619,15 @@ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
       if (PANVK_DEBUG(DUMP))
          pandecode_dump_mappings(dev->debug.decode_ctx);
 
-      if (PANVK_DEBUG(SYNC))
+      if (PANVK_DEBUG(SYNC)) {
+#if PAN_ARCH == 9
+         panvk_sync_decode_fault(dev, batch, submit.jc, "frag",
+                                 phys_dev->kmod.dev->props.gpu_id);
+#else
          pandecode_abort_on_fault(dev->debug.decode_ctx, submit.jc,
                                   phys_dev->kmod.dev->props.gpu_id);
+#endif
+      }
    }
 
    if (PANVK_DEBUG(TRACE))
