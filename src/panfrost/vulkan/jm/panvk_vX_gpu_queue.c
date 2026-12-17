@@ -23,6 +23,7 @@
 #include "panvk_physical_device.h"
 #include "panvk_priv_bo.h"
 #include "panvk_queue.h"
+#include "panvk_valk_snap.h"
 
 #include "vk_common_entrypoints.h"
 #include "vk_drm_syncobj.h"
@@ -139,9 +140,207 @@ panvk_job_desc_size(const uint32_t *w)
  * (descriptors, shaders with disassembly) into PANDECODE_DUMP_FILE, then
  * abort, as pandecode_abort_on_fault() did, but leaving the decode behind.
  * Debug only: nothing changes unless PANVK_DEBUG=sync. */
+struct valk_snapset {
+   unsigned n, njobs;
+   bool bad_at_submit;
+   struct {
+      uint64_t va;
+      size_t len;
+      uint8_t *data;
+   } r[16];
+   uint64_t jobs[512];
+};
+
+static bool
+valk_job_type_ok(unsigned t)
+{
+   return t == 1 || t == 2 || t == 3 || t == 4 || t == 7 || t == 9 ||
+          t == 10 || t == 11 || t == 12;
+}
+
+/* LOCAL (RP4-96 debug): with PANVK_DEBUG=sync, copy the memory that holds a
+ * chain's jobs right before PANFROST_SUBMIT, so a fault can be diffed against
+ * what the CPU had written by submit time. Also checks every job header now:
+ * a bad header at submit means the corruption happened before the GPU ran. */
+static struct valk_snapset *
+valk_snap_take(struct panvk_device *dev, struct panvk_cmd_buffer *cmdbuf,
+               uint64_t jc, unsigned is_frag)
+{
+   struct pandecode_context *ctx = dev->debug.decode_ctx;
+   struct valk_snapset *ss = calloc(1, sizeof(*ss));
+   uint64_t va = jc;
+
+   valk_ev_log(VEV_SUBMIT, jc, 0, cmdbuf ? (void *)&cmdbuf->desc_pool : NULL,
+               is_frag, NULL);
+   if (!ss)
+      return NULL;
+
+   simple_mtx_lock(&ctx->lock);
+   while (va && ss->njobs < ARRAY_SIZE(ss->jobs)) {
+      uint64_t mva;
+      size_t mlen;
+      const uint8_t *base = valk_snap_lookup(ctx, va, &mva, &mlen);
+      if (!base) {
+         fprintf(stderr, "valk-snap: SUBMIT-TIME job 0x%" PRIx64
+                 " is not in any host-mapped BO (chain 0x%" PRIx64 ")\n", va, jc);
+         ss->bad_at_submit = true;
+         break;
+      }
+
+      uint64_t rva = mva;
+      size_t rlen = mlen;
+      if (mlen > (1u << 20)) {
+         rva = MAX2(mva, (va & ~0xfffull) - 0x8000);
+         rlen = MIN2(0x10000, mva + mlen - rva);
+      }
+      bool have = false;
+      for (unsigned i = 0; i < ss->n; i++)
+         have |= ss->r[i].va <= va && va + 128 <= ss->r[i].va + ss->r[i].len;
+      if (!have && ss->n < ARRAY_SIZE(ss->r)) {
+         ss->r[ss->n].data = malloc(rlen);
+         if (ss->r[ss->n].data) {
+            memcpy(ss->r[ss->n].data, base + (rva - mva), rlen);
+            ss->r[ss->n].va = rva;
+            ss->r[ss->n].len = rlen;
+            ss->n++;
+         }
+      }
+
+      const uint8_t *hp = base + (va - mva);
+      pan_unpack((const struct mali_job_header_packed *)hp, JOB_HEADER, h);
+      ss->jobs[ss->njobs++] = va;
+
+      uint64_t nva;
+      size_t nlen;
+      if (!valk_job_type_ok(h.type) ||
+          (h.next && !valk_snap_lookup(ctx, h.next, &nva, &nlen))) {
+         fprintf(stderr, "valk-snap: SUBMIT-TIME bad job header in %s chain 0x%"
+                 PRIx64 " job #%u at 0x%" PRIx64 ": type %u next 0x%" PRIx64 "\n",
+                 is_frag ? "frag" : "vtc", jc, ss->njobs - 1, va,
+                 (unsigned)h.type, h.next);
+         valk_snap_hexdump("submit", va, hp, 128);
+         ss->bad_at_submit = true;
+         simple_mtx_unlock(&ctx->lock);
+         valk_ev_report(va, 128);
+         simple_mtx_lock(&ctx->lock);
+         break;
+      }
+      va = h.next;
+   }
+   simple_mtx_unlock(&ctx->lock);
+   return ss;
+}
+
+static void
+valk_snap_free(struct valk_snapset *ss)
+{
+   if (!ss)
+      return;
+   for (unsigned i = 0; i < ss->n; i++)
+      free(ss->r[i].data);
+   free(ss);
+}
+
+static bool
+valk_snap_gpu_written(const struct valk_snapset *ss, uint64_t va)
+{
+   /* Words 0-3 of a job header (status, first task, fault pointer) are
+    * written by the GPU. */
+   for (unsigned i = 0; i < ss->njobs; i++) {
+      if (va >= ss->jobs[i] && va < ss->jobs[i] + 16)
+         return true;
+   }
+   return false;
+}
+
+/* Caller holds ctx->lock; memory was invalidated after the wait. */
+static void
+valk_snap_diff(struct pandecode_context *ctx, const struct valk_snapset *ss,
+               uint64_t fva)
+{
+   unsigned lines = 0, shown = 0;
+   uint64_t first_lines[4];
+   unsigned nfirst = 0;
+
+   fprintf(stderr, "valk-snap: fault at 0x%" PRIx64 ", %u jobs and %u ranges "
+           "snapshotted at submit, bad_at_submit %d\n",
+           fva, ss->njobs, ss->n, ss->bad_at_submit);
+
+   for (unsigned i = 0; i < ss->n; i++) {
+      uint64_t mva;
+      size_t mlen;
+      const uint8_t *base = valk_snap_lookup(ctx, ss->r[i].va, &mva, &mlen);
+      if (!base || ss->r[i].va + ss->r[i].len > mva + mlen) {
+         fprintf(stderr, "valk-diff: range 0x%" PRIx64 "+0x%zx no longer mapped\n",
+                 ss->r[i].va, ss->r[i].len);
+         continue;
+      }
+      const uint8_t *cur = base + (ss->r[i].va - mva);
+      for (size_t off = 0; off < ss->r[i].len; off += 64) {
+         size_t l = MIN2(64, ss->r[i].len - off);
+         unsigned nb = 0;
+         for (size_t b = 0; b < l; b++) {
+            if (cur[off + b] != ss->r[i].data[off + b] &&
+                !valk_snap_gpu_written(ss, ss->r[i].va + off + b))
+               nb++;
+         }
+         if (!nb)
+            continue;
+         uint64_t lva = ss->r[i].va + off;
+         lines++;
+         if (nfirst < ARRAY_SIZE(first_lines))
+            first_lines[nfirst++] = lva;
+         if (shown++ < 32)
+            fprintf(stderr, "valk-diff: line 0x%" PRIx64 " %u bytes changed after submit\n",
+                    lva, nb);
+         if (shown <= 6) {
+            valk_snap_hexdump("snap", lva, ss->r[i].data + off, l);
+            valk_snap_hexdump("now ", lva, cur + off, l);
+         }
+      }
+   }
+   fprintf(stderr, "valk-diff: %u changed 64-byte lines in the snapshotted ranges\n",
+           lines);
+
+   /* The faulting header: as snapshotted and as it is now. */
+   for (unsigned i = 0; i < ss->n; i++) {
+      if (fva >= ss->r[i].va && fva + 128 <= ss->r[i].va + ss->r[i].len) {
+         const uint8_t *sp = ss->r[i].data + (fva - ss->r[i].va);
+         pan_unpack((const struct mali_job_header_packed *)sp, JOB_HEADER, sh);
+         fprintf(stderr, "valk-snap: faulting header AT SUBMIT: type %u index %u "
+                 "next 0x%" PRIx64 " (%s)\n", (unsigned)sh.type, sh.index, sh.next,
+                 valk_job_type_ok(sh.type) ? "valid" : "INVALID");
+         valk_snap_hexdump("hdr-snap", fva, sp, 128);
+      }
+   }
+   uint64_t mva;
+   size_t mlen;
+   const uint8_t *base = valk_snap_lookup(ctx, fva, &mva, &mlen);
+   if (base && fva + 128 <= mva + mlen) {
+      const uint8_t *cp = base + (fva - mva);
+      valk_snap_hexdump("hdr-now ", fva, cp, 128);
+      fprintf(stderr, "valk-snap: search for the faulting header's bytes 16-63:\n");
+      valk_snap_search(ctx, cp + 16, 48, fva + 16, 8);
+   }
+
+   for (unsigned i = 0; i < nfirst && i < 3; i++) {
+      const uint8_t *lb = valk_snap_lookup(ctx, first_lines[i], &mva, &mlen);
+      if (lb && first_lines[i] + 64 <= mva + mlen) {
+         fprintf(stderr, "valk-snap: search for changed line 0x%" PRIx64 ":\n",
+                 first_lines[i]);
+         valk_snap_search(ctx, lb + (first_lines[i] - mva), 64, first_lines[i], 8);
+      }
+   }
+   valk_snap_page_alias(ctx, fva & ~0xfffull);
+   for (unsigned i = 0; i < nfirst && i < 2; i++)
+      valk_snap_page_alias(ctx, first_lines[i] & ~0xfffull);
+   fflush(stderr);
+}
+
 static void
 panvk_sync_decode_fault(struct panvk_device *dev, const struct panvk_batch *batch,
-                        uint64_t jc, const char *what, unsigned gpu_id)
+                        uint64_t jc, const char *what, unsigned gpu_id,
+                        struct valk_snapset *ss)
 {
    struct pandecode_context *ctx = dev->debug.decode_ctx;
    uint64_t va = jc;
@@ -166,6 +365,14 @@ panvk_sync_decode_fault(struct panvk_device *dev, const struct panvk_batch *batc
                  (uint64_t)h.fault_pointer,
                  h.next, batch->vtc_jc.first_job, batch->frag_jc.first_job);
          fflush(stderr);
+         if (ss) {
+            simple_mtx_lock(&ctx->lock);
+            valk_snap_diff(ctx, ss, va);
+            simple_mtx_unlock(&ctx->lock);
+            /* Owners of the faulting header and of its 4 KiB page. */
+            valk_ev_report(va, 128);
+            valk_ev_report(va & ~0xfffull, 0x1000);
+         }
          if (batch->vtc_jc.first_job)
             pandecode_jc(ctx, batch->vtc_jc.first_job, gpu_id);
          if (batch->frag_jc.first_job)
@@ -179,6 +386,7 @@ panvk_sync_decode_fault(struct panvk_device *dev, const struct panvk_batch *batc
    } while (va);
    pandecode_map_read_write(ctx);
    simple_mtx_unlock(&ctx->lock);
+   valk_snap_free(ss);
 }
 #endif
 
@@ -516,6 +724,10 @@ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
          .jm_ctx_handle = queue->jm_ctx,
       };
 
+#if PAN_ARCH == 9
+      struct valk_snapset *valk_ss =
+         PANVK_DEBUG(SYNC) ? valk_snap_take(dev, cmdbuf, submit.jc, 0) : NULL;
+#endif
       ret = pan_kmod_ioctl(dev->drm_fd, DRM_IOCTL_PANFROST_SUBMIT, &submit);
       if (ret)
          return vk_queue_set_lost(&queue->vk, "PANFROST_SUBMIT failed: %m");
@@ -547,7 +759,7 @@ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
       if (PANVK_DEBUG(SYNC)) {
 #if PAN_ARCH == 9
          panvk_sync_decode_fault(dev, batch, submit.jc, "vtc",
-                                 phys_dev->kmod.dev->props.gpu_id);
+                                 phys_dev->kmod.dev->props.gpu_id, valk_ss);
 #else
          pandecode_abort_on_fault(dev->debug.decode_ctx, submit.jc,
                                   phys_dev->kmod.dev->props.gpu_id);
@@ -574,6 +786,10 @@ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
          submit.in_sync_count = nr_in_fences;
       }
 
+#if PAN_ARCH == 9
+      struct valk_snapset *valk_ss =
+         PANVK_DEBUG(SYNC) ? valk_snap_take(dev, cmdbuf, submit.jc, 1) : NULL;
+#endif
       ret = pan_kmod_ioctl(dev->drm_fd, DRM_IOCTL_PANFROST_SUBMIT, &submit);
       if (ret)
          return vk_queue_set_lost(&queue->vk, "PANFROST_SUBMIT failed: %m");
@@ -622,7 +838,7 @@ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
       if (PANVK_DEBUG(SYNC)) {
 #if PAN_ARCH == 9
          panvk_sync_decode_fault(dev, batch, submit.jc, "frag",
-                                 phys_dev->kmod.dev->props.gpu_id);
+                                 phys_dev->kmod.dev->props.gpu_id, valk_ss);
 #else
          pandecode_abort_on_fault(dev->debug.decode_ctx, submit.jc,
                                   phys_dev->kmod.dev->props.gpu_id);

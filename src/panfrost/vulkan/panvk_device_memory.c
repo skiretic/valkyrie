@@ -4,6 +4,7 @@
  */
 
 #include "genxml/decode.h"
+#include "panvk_valk_snap.h"
 
 #include "vulkan/util/vk_util.h"
 
@@ -224,7 +225,9 @@ panvk_AllocateMemory(VkDevice _device,
    }
 
    if (device->debug.decode_ctx) {
-      if (PANVK_DEBUG(DUMP) || PANVK_DEBUG(TRACE)) {
+      /* LOCAL (RP4-96 debug): map in sync mode too, so the fault forensics
+       * can search user memory. */
+      if (PANVK_DEBUG(DUMP) || PANVK_DEBUG(TRACE) || PANVK_DEBUG(SYNC)) {
          void *cpu =
             pan_kmod_bo_mmap(mem->bo, PROT_READ | PROT_WRITE, MAP_SHARED, NULL);
          if (cpu != MAP_FAILED)
@@ -239,6 +242,8 @@ panvk_AllocateMemory(VkDevice _device,
                             NULL);
    }
 
+   valk_ev_log(VEV_MEM_NEW, mem->addr.dev, pan_kmod_bo_size(mem->bo), mem, 0,
+               "VkDeviceMemory");
    panvk_memory_emit_report(device, mem, pAllocateInfo, VK_SUCCESS);
 
    vk_memory_budget_add(physical_device->memory.budget, 0,
@@ -286,6 +291,8 @@ panvk_FreeMemory(VkDevice _device, VkDeviceMemory _mem,
                         pan_kmod_bo_size(mem->bo));
 
    panvk_device_untrack_bo(device, mem->bo);
+   valk_ev_log(VEV_MEM_FREE, mem->addr.dev, pan_kmod_bo_size(mem->bo), mem, 0,
+               "VkDeviceMemory");
 
    if (device->debug.decode_ctx) {
       pandecode_inject_free(device->debug.decode_ctx, mem->addr.dev,

@@ -1,0 +1,237 @@
+/*
+ * LOCAL (Valkyrie, RP4-96 debug): see panvk_valk_snap.h.
+ * SPDX-License-Identifier: MIT
+ */
+#include "panvk_valk_snap.h"
+
+#include <inttypes.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+#include "genxml/decode.h"
+#include "util/rb_tree.h"
+#include "util/u_atomic.h"
+
+struct valk_ev {
+   uint64_t seq;
+   uint64_t va;
+   uint64_t size;
+   const void *pool;
+   const char *label;
+   uint32_t tid;
+   uint16_t type;
+   uint16_t aux;
+};
+
+#define VALK_BO_RING (1u << 16)
+#define VALK_ALLOC_RING (1u << 19)
+static struct valk_ev valk_bo_ring[VALK_BO_RING];
+static struct valk_ev valk_alloc_ring[VALK_ALLOC_RING];
+static uint64_t valk_seq, valk_bo_head, valk_alloc_head;
+
+static const char *const valk_ev_names[] = {
+   "?", "BO_NEW", "BO_FREE", "MEM_NEW", "MEM_FREE",
+   "BACKING", "RETURN", "ALLOC", "SUBMIT",
+};
+
+void
+valk_ev_log_(unsigned type, uint64_t va, uint64_t size, const void *pool,
+             unsigned aux, const char *label)
+{
+   bool alloc = type == VEV_ALLOC;
+   uint64_t idx = p_atomic_inc_return(alloc ? &valk_alloc_head : &valk_bo_head) - 1;
+   struct valk_ev *e = alloc ? &valk_alloc_ring[idx & (VALK_ALLOC_RING - 1)]
+                             : &valk_bo_ring[idx & (VALK_BO_RING - 1)];
+   e->seq = 0;
+   e->va = va;
+   e->size = size;
+   e->pool = pool;
+   e->label = label;
+   e->tid = (uint32_t)syscall(SYS_gettid);
+   e->type = type;
+   e->aux = aux;
+   __atomic_store_n(&e->seq, p_atomic_inc_return(&valk_seq), __ATOMIC_RELEASE);
+}
+
+static bool
+valk_overlaps(const struct valk_ev *e, uint64_t va, uint64_t len)
+{
+   uint64_t sz = e->size ? e->size : 1;
+   return e->seq && e->va < va + len && va < e->va + sz;
+}
+
+static void
+valk_ev_print(const char *pfx, const struct valk_ev *e)
+{
+   fprintf(stderr,
+           "valk-own: %s seq %" PRIu64 " %-8s va 0x%" PRIx64 " size 0x%" PRIx64
+           " pool %p aux %u tid %u %s\n",
+           pfx, e->seq, valk_ev_names[e->type < 9 ? e->type : 0], e->va,
+           e->size, e->pool, e->aux, e->tid, e->label ? e->label : "");
+}
+
+void
+valk_ev_report(uint64_t va, uint64_t len)
+{
+   uint64_t bo_head = p_atomic_read(&valk_bo_head);
+   uint64_t al_head = p_atomic_read(&valk_alloc_head);
+   unsigned n = 0;
+
+   fprintf(stderr,
+           "valk-own: --- range 0x%" PRIx64 "+0x%" PRIx64
+           " (now seq %" PRIu64 ", bo events %" PRIu64 ", allocs %" PRIu64 ")\n",
+           va, len, p_atomic_read(&valk_seq), bo_head, al_head);
+
+   uint64_t bo_lo = bo_head > VALK_BO_RING ? bo_head - VALK_BO_RING : 0;
+   for (uint64_t i = bo_head; i-- > bo_lo && n < 48;) {
+      const struct valk_ev *e = &valk_bo_ring[i & (VALK_BO_RING - 1)];
+      if (e->type != VEV_SUBMIT && valk_overlaps(e, va, len)) {
+         valk_ev_print("bo   ", e);
+         n++;
+      }
+   }
+
+   n = 0;
+   uint64_t al_lo = al_head > VALK_ALLOC_RING ? al_head - VALK_ALLOC_RING : 0;
+   for (uint64_t i = al_head; i-- > al_lo && n < 24;) {
+      const struct valk_ev *e = &valk_alloc_ring[i & (VALK_ALLOC_RING - 1)];
+      if (!valk_overlaps(e, va, len))
+         continue;
+      /* Has this pool given the containing BO back since? */
+      uint64_t ret_seq = 0;
+      for (uint64_t j = bo_head; j-- > bo_lo;) {
+         const struct valk_ev *r = &valk_bo_ring[j & (VALK_BO_RING - 1)];
+         if (r->seq <= e->seq)
+            break;
+         if (r->type == VEV_RETURN && r->pool == e->pool &&
+             r->va <= e->va && e->va < r->va + r->size)
+            ret_seq = r->seq;
+      }
+      char pfx[64];
+      if (ret_seq)
+         snprintf(pfx, sizeof(pfx), "alloc returned@%" PRIu64, ret_seq);
+      else
+         snprintf(pfx, sizeof(pfx), "alloc LIVE");
+      valk_ev_print(pfx, e);
+      n++;
+   }
+
+   /* The last submits, to map pools to command buffers and batches. */
+   n = 0;
+   for (uint64_t i = bo_head; i-- > bo_lo && n < 6;) {
+      const struct valk_ev *e = &valk_bo_ring[i & (VALK_BO_RING - 1)];
+      if (e->seq && e->type == VEV_SUBMIT) {
+         valk_ev_print("submit", e);
+         n++;
+      }
+   }
+   fflush(stderr);
+}
+
+static int
+valk_cmp_key(const struct rb_node *lhs, const void *key)
+{
+   const struct pandecode_mapped_memory *mem =
+      rb_node_data(struct pandecode_mapped_memory, lhs, node);
+   uint64_t gpu_va = *(const uint64_t *)key;
+
+   if (mem->gpu_va <= gpu_va && gpu_va < mem->gpu_va + mem->length)
+      return 0;
+   return mem->gpu_va < gpu_va ? -1 : 1;
+}
+
+const void *
+valk_snap_lookup(struct pandecode_context *ctx, uint64_t va, uint64_t *map_va,
+                 size_t *map_len)
+{
+   struct rb_node *node = rb_tree_search(&ctx->mmap_tree, &va, valk_cmp_key);
+   if (!node)
+      return NULL;
+   const struct pandecode_mapped_memory *mem =
+      rb_node_data(struct pandecode_mapped_memory, node, node);
+   if (!mem->addr)
+      return NULL;
+   *map_va = mem->gpu_va;
+   *map_len = mem->length;
+   return mem->addr;
+}
+
+void
+valk_snap_search(struct pandecode_context *ctx, const void *pat, size_t len,
+                 uint64_t skip_va, unsigned max)
+{
+   unsigned n = 0, maps = 0;
+   uint64_t bytes = 0;
+
+   rb_tree_foreach(struct pandecode_mapped_memory, mem, &ctx->mmap_tree, node) {
+      if (!mem->addr || mem->length < len)
+         continue;
+      maps++;
+      bytes += mem->length;
+      const uint8_t *p = mem->addr, *end = p + mem->length - len + 1;
+      while (p < end) {
+         const uint8_t *hit = memmem(p, end - p + len - 1, pat, len);
+         if (!hit)
+            break;
+         uint64_t hva = mem->gpu_va + (hit - (const uint8_t *)mem->addr);
+         if (hva != skip_va) {
+            fprintf(stderr, "valk-match: 0x%" PRIx64 " in %s 0x%" PRIx64 "+0x%zx\n",
+                    hva, mem->name, mem->gpu_va, mem->length);
+            if (++n >= max)
+               goto out;
+         }
+         p = hit + 1;
+      }
+   }
+out:
+   fprintf(stderr, "valk-match: %u matches (searched %u host-mapped ranges, %" PRIu64 " bytes)\n",
+           n, maps, bytes);
+   fflush(stderr);
+}
+
+void
+valk_snap_page_alias(struct pandecode_context *ctx, uint64_t page_va)
+{
+   uint64_t mva;
+   size_t mlen;
+   const uint8_t *base = valk_snap_lookup(ctx, page_va, &mva, &mlen);
+   unsigned n = 0;
+
+   if (!base || page_va + 4096 > mva + mlen)
+      return;
+   const uint8_t *page = base + (page_va - mva);
+
+   rb_tree_foreach(struct pandecode_mapped_memory, mem, &ctx->mmap_tree, node) {
+      if (!mem->addr)
+         continue;
+      for (size_t off = 0; off + 4096 <= mem->length; off += 4096) {
+         uint64_t va = mem->gpu_va + off;
+         if (va == page_va)
+            continue;
+         const uint8_t *q = (const uint8_t *)mem->addr + off;
+         if (!memcmp(q, page, 64) && !memcmp(q, page, 4096)) {
+            fprintf(stderr, "valk-alias: page 0x%" PRIx64 " == page 0x%" PRIx64 " (%s)\n",
+                    page_va, va, mem->name);
+            if (++n >= 8)
+               goto out;
+         }
+      }
+   }
+out:
+   fprintf(stderr, "valk-alias: %u identical pages for 0x%" PRIx64 "\n", n, page_va);
+   fflush(stderr);
+}
+
+void
+valk_snap_hexdump(const char *tag, uint64_t va, const void *p, size_t len)
+{
+   const uint8_t *b = p;
+   for (size_t i = 0; i < len; i += 16) {
+      fprintf(stderr, "valk-hex %s %" PRIx64 ":", tag, va + i);
+      for (size_t j = i; j < i + 16 && j < len; j++)
+         fprintf(stderr, " %02x", b[j]);
+      fprintf(stderr, "\n");
+   }
+}

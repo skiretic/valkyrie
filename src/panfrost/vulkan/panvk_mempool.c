@@ -7,6 +7,7 @@
 #include "panvk_device.h"
 #include "panvk_mempool.h"
 #include "panvk_priv_bo.h"
+#include "panvk_valk_snap.h"
 
 #include "kmod/pan_kmod.h"
 
@@ -59,6 +60,7 @@ panvk_pool_alloc_backing(struct panvk_pool *pool, size_t sz)
    size_t bo_sz = ALIGN_POT(MAX2(pool->base.slab_size, sz),
                             panvk_get_gpu_page_size(pool->dev));
    struct panvk_priv_bo *bo = NULL;
+   unsigned valk_src = 0;
 
    /* If there's a free BO in our BO pool, let's pick it. */
    if (pool->bo_pool && bo_sz == pool->base.slab_size &&
@@ -66,6 +68,7 @@ panvk_pool_alloc_backing(struct panvk_pool *pool, size_t sz)
       bo =
          list_first_entry(&pool->bo_pool->free_bos, struct panvk_priv_bo, node);
       list_del(&bo->node);
+      valk_src = 1;
    } else {
       if (pool->big_bo_pool) {
          list_for_each_entry_safe(struct panvk_priv_bo, pooled_bo,
@@ -75,6 +78,7 @@ panvk_pool_alloc_backing(struct panvk_pool *pool, size_t sz)
             if (picked_bo_sz >= bo_sz) {
                bo = pooled_bo;
                list_del(&bo->node);
+               valk_src = 2;
                break;
             }
          }
@@ -108,6 +112,9 @@ panvk_pool_alloc_backing(struct panvk_pool *pool, size_t sz)
 
    if (bo == NULL)
       return NULL;
+
+   valk_ev_log(VEV_BACKING, bo->addr.dev, pan_kmod_bo_size(bo->bo), pool,
+               valk_src, pool->props.label);
 
    if (pool->props.owns_bos) {
       if (pan_kmod_bo_size(bo->bo) == pool->base.slab_size)
@@ -186,6 +193,10 @@ panvk_pool_alloc_mem(struct panvk_pool *pool, struct panvk_pool_alloc_info info)
       .offset = offset,
    };
 
+   if (bo)
+      valk_ev_log(VEV_ALLOC, bo->addr.dev + offset, info.size, pool, 0,
+                  pool->props.label);
+
    if (pool->props.needs_locking)
       simple_mtx_unlock(&pool->lock);
 
@@ -236,6 +247,14 @@ panvk_pool_init(struct panvk_pool *pool, struct panvk_device *dev,
 void
 panvk_pool_reset(struct panvk_pool *pool)
 {
+   if (PANVK_DEBUG(SYNC)) {
+      list_for_each_entry(struct panvk_priv_bo, bo, &pool->bos, node)
+         valk_ev_log_(VEV_RETURN, bo->addr.dev, pan_kmod_bo_size(bo->bo), pool,
+                      pool->bo_pool != NULL, pool->props.label);
+      list_for_each_entry(struct panvk_priv_bo, bo, &pool->big_bos, node)
+         valk_ev_log_(VEV_RETURN, bo->addr.dev, pan_kmod_bo_size(bo->bo), pool,
+                      pool->big_bo_pool != NULL, pool->props.label);
+   }
    if (pool->bo_pool) {
       list_splicetail(&pool->bos, &pool->bo_pool->free_bos);
       list_inithead(&pool->bos);

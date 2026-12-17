@@ -15,6 +15,7 @@
 #include "pan_props.h"
 
 #include "genxml/decode.h"
+#include "panvk_valk_snap.h"
 
 VkResult
 panvk_priv_bo_create(struct panvk_device *dev, uint64_t size, uint32_t flags,
@@ -95,6 +96,8 @@ panvk_priv_bo_create(struct panvk_device *dev, uint64_t size, uint32_t flags,
    }
 
    p_atomic_set(&priv_bo->refcnt, 1);
+   valk_ev_log(VEV_BO_NEW, priv_bo->addr.dev, pan_kmod_bo_size(priv_bo->bo),
+               priv_bo, 0, label);
 
    /* The tiler heaps are listed by the batches that use them, see
     * panvk_device::live_bos. */
@@ -144,6 +147,8 @@ panvk_priv_bo_invalidate(struct panvk_priv_bo *priv_bo, size_t offset,
 static void
 panvk_priv_bo_destroy(struct panvk_priv_bo *priv_bo)
 {
+   valk_ev_log(VEV_BO_FREE, priv_bo->addr.dev, pan_kmod_bo_size(priv_bo->bo),
+               priv_bo, 0, NULL);
    struct panvk_device *dev = priv_bo->dev;
 
    panvk_device_untrack_bo(dev, priv_bo->bo);
