@@ -383,6 +383,8 @@ panvk_MapMemory2KHR(VkDevice _device, const VkMemoryMapInfoKHR *pMemoryMapInfo,
       assert(offset == 0 && size == mem->bo->size);
       host_addr = placed_info->pPlacedAddress;
       map_flags |= MAP_FIXED;
+      if (PANVK_DEBUG(SYNC))
+         valk_placed_check(host_addr, pan_kmod_bo_size(mem->bo), mem->addr.dev);
    }
 
    void *addr =

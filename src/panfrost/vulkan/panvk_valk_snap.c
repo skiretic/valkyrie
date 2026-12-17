@@ -212,8 +212,9 @@ valk_snap_page_alias(struct pandecode_context *ctx, uint64_t page_va)
             continue;
          const uint8_t *q = (const uint8_t *)mem->addr + off;
          if (!memcmp(q, page, 64) && !memcmp(q, page, 4096)) {
-            fprintf(stderr, "valk-alias: page 0x%" PRIx64 " == page 0x%" PRIx64 " (%s)\n",
-                    page_va, va, mem->name);
+            fprintf(stderr, "valk-alias: page 0x%" PRIx64 " (host %p) == page 0x%" PRIx64
+                    " (%s, host %p)\n", page_va, (const void *)page, va, mem->name,
+                    (const void *)q);
             if (++n >= 8)
                goto out;
          }
@@ -234,4 +235,48 @@ valk_snap_hexdump(const char *tag, uint64_t va, const void *p, size_t len)
          fprintf(stderr, " %02x", b[j]);
       fprintf(stderr, "\n");
    }
+}
+
+static uint64_t valk_low_maps, valk_all_maps;
+
+void
+valk_host_map_note(const void *host, uint64_t size, uint64_t dev_va,
+                   const char *label)
+{
+   uint64_t all = p_atomic_inc_return(&valk_all_maps);
+   if (!host || (uintptr_t)host >= (1ull << 32))
+      return;
+   uint64_t n = p_atomic_inc_return(&valk_low_maps);
+   if (n <= 64 || !(n % 256))
+      fprintf(stderr, "valk-lowmap: #%" PRIu64 " of %" PRIu64 " driver BO maps below 4 GiB: "
+              "host %p+0x%" PRIx64 " (BO 0x%" PRIx64 ", %s)\n", n, all, host, size,
+              dev_va, label ? label : "");
+}
+
+void
+valk_placed_check(const void *host, uint64_t size, uint64_t dev_va)
+{
+   uintptr_t lo = (uintptr_t)host, hi = lo + size;
+   unsigned n = 0, drm = 0;
+   char line[512];
+   FILE *f = fopen("/proc/self/maps", "r");
+
+   if (!f)
+      return;
+   while (fgets(line, sizeof(line), f)) {
+      unsigned long a, b;
+      if (sscanf(line, "%lx-%lx", &a, &b) != 2 || b <= lo || a >= hi)
+         continue;
+      bool is_drm = strstr(line, "/dev/dri") != NULL;
+      drm += is_drm;
+      if (n++ < 8 || is_drm)
+         fprintf(stderr, "valk-placed: %s target 0x%lx-0x%lx%s (mem 0x%" PRIx64
+                 ") overlaps: %s", is_drm ? "CLOBBER" : "ok", (unsigned long)lo,
+                 (unsigned long)hi, hi <= (1ull << 32) ? " <4G" : " >=4G", dev_va, line);
+   }
+   fclose(f);
+   if (drm)
+      fprintf(stderr, "valk-placed: CLOBBER %u DRM mapping(s) replaced by a placed map "
+              "of mem 0x%" PRIx64 " at %p+0x%" PRIx64 "\n", drm, dev_va, host, size);
+   fflush(stderr);
 }

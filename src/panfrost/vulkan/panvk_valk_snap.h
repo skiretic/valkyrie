@@ -51,6 +51,16 @@ void valk_snap_search(struct pandecode_context *ctx, const void *pat,
  * equal the page at page_va (a page alias shows as an identical page). */
 void valk_snap_page_alias(struct pandecode_context *ctx, uint64_t page_va);
 
+/* Before a VK_MEMORY_MAP_PLACED_BIT_EXT mmap(MAP_FIXED): print every existing
+ * mapping in [host, host + size) from /proc/self/maps, flagging DRM BO
+ * mappings, which MAP_FIXED would silently replace. */
+void valk_placed_check(const void *host, uint64_t size, uint64_t dev_va);
+
+/* Note a driver BO CPU mapping; those below 4 GiB sit in the range WoW64 Wine
+ * manages itself and are logged (first 64, then a count every 256). */
+void valk_host_map_note(const void *host, uint64_t size, uint64_t dev_va,
+                        const char *label);
+
 void valk_snap_hexdump(const char *tag, uint64_t va, const void *p, size_t len);
 
 #endif

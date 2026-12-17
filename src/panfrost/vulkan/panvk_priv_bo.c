@@ -98,6 +98,9 @@ panvk_priv_bo_create(struct panvk_device *dev, uint64_t size, uint32_t flags,
    p_atomic_set(&priv_bo->refcnt, 1);
    valk_ev_log(VEV_BO_NEW, priv_bo->addr.dev, pan_kmod_bo_size(priv_bo->bo),
                priv_bo, 0, label);
+   if (PANVK_DEBUG(SYNC))
+      valk_host_map_note(priv_bo->addr.host, pan_kmod_bo_size(priv_bo->bo),
+                         priv_bo->addr.dev, label);
 
    /* The tiler heaps are listed by the batches that use them, see
     * panvk_device::live_bos. */
