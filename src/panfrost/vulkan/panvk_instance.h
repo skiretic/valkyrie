@@ -79,6 +79,10 @@ enum panvk_debug_flags {
  * to 11_0. PANVK_DEBUG=no_tess hides it even with tess set. */
 #define PANVK_DEBUG_NO_TESS (1ull << 52)
 #define PANVK_DEBUG_TESS (1ull << 53)
+/* Valkyrie: print the driver's vk_errorf()/vk_logw() messages (vk_log.c only
+ * prints them in debug builds or to a debug-utils messenger) to the Mesa log,
+ * stderr by default. */
+#define PANVK_DEBUG_VKLOG (1ull << 54)
 
 extern uint64_t panvk_debug;
 

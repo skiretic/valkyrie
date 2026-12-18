@@ -77,6 +77,7 @@ static const struct debug_control panvk_debug_options[] = {
    {"no_clip_drop", PANVK_DEBUG_NO_CLIP_DROP},
    {"no_tess", PANVK_DEBUG_NO_TESS},
    {"tess", PANVK_DEBUG_TESS},
+   {"vklog", PANVK_DEBUG_VKLOG},
    {NULL, 0},
 };
 
@@ -333,6 +334,9 @@ panvk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
    }
 
    panvk_init_dri_options(instance);
+
+   if (PANVK_DEBUG(VKLOG))
+      instance->vk.enable_debug_logging = true;
 
    instance->kmod.allocator = (struct pan_kmod_allocator){
       .zalloc = panvk_kmod_zalloc,
